@@ -780,6 +780,8 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
             var revives = 0
             var waitInflightSince: Date?
             var parks = 0
+            // 在拿 e.lock 之前问一次：isCurrent 自己也带锁，锁里再调有反向等待的风险。
+            let servingCurrent = DYStreamStore.shared.isCurrent(e.id)
             #if DEBUG
             let reqT0 = Date(), reqStart = cursor
             if DYStreamStore.shared.isCurrent(e.id) {
@@ -856,6 +858,16 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
                     allowed = max(allowed, min(total, cursor + DYStreamPlan.minFetchBytes))
                 }
                 var fetch = DYStreamPlan.nextFetch(need: cursor, ranges: e.ranges, total: total, allowed: allowed)
+                // 当前条按需放开一小段：播放器的前向缓冲不受我们控制（自定义 loader 下
+                // preferredForwardBufferDuration 经常被忽略），它会一路往后要。以前这种请求
+                // 被前瞻拦下、park 2 秒再开跳读窗口，日志里就是反复 DDSTREAMPARK。
+                // 播放器真在等这段数据时，先给 1MB（蜂窝 256KB），下一段等播放位置推进再给。
+                if fetch == nil, cursor < total, !e.ranges.contains(where: { $0.contains(cursor) }),
+                   servingCurrent {
+                    let step: Int64 = DYNetPath.shared.cellular ? 256 * 1024 : 1024 * 1024
+                    allowed = max(allowed, min(total, cursor + step))
+                    fetch = DYStreamPlan.nextFetch(need: cursor, ranges: e.ranges, total: total, allowed: allowed)
+                }
                 if let f = fetch, let busy = e.inflight.map(\.lowerBound).filter({ $0 > f.lowerBound && $0 < f.upperBound }).min() {
                     fetch = f.lowerBound..<busy
                 }
