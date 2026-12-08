@@ -2357,10 +2357,6 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             }
         }
         // 开 App 时推荐没拉到（签名还没好 / 网络抖一下）：签名一就绪立刻补拉，之后每 2 秒检查一次（补拉本身 3 秒节流）
-        // 看得见但不是当前条的页面被拖了进度条：切成当前条，松手才会真的播。
-        .onReceive(NotificationCenter.default.publisher(for: .dyRequestActivateVideo)) {
-            activateRequestedVideo($0)
-        }
         .onReceive(bridge.$signReady) { ok in if ok { refillIfStuck(reason: "sign") } }
         .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in refillIfStuck(reason: "timer") }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
@@ -3735,10 +3731,6 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         // 侧栏作者主页与视频并排时，划到下一条视频要换成新视频作者的主页
         .onChange(of: commentAweme?.id) { _, _ in followAuthorPane() }
         // 开 App 时推荐没拉到（签名还没好 / 网络抖一下）：签名一就绪立刻补拉，之后每 2 秒检查一次（补拉本身 3 秒节流）
-        // 看得见但不是当前条的页面被拖了进度条：切成当前条，松手才会真的播。
-        .onReceive(NotificationCenter.default.publisher(for: .dyRequestActivateVideo)) {
-            activateRequestedVideo($0)
-        }
         .onReceive(bridge.$signReady) { ok in if ok { refillIfStuck(reason: "sign") } }
         .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in refillIfStuck(reason: "timer") }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
