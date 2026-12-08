@@ -2211,9 +2211,14 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                 }
                 // 恢复的会话里「当前条之后」是上次的排法：按现在的方向 / 比例重排（当前这条不动）
                 if currentIndex != nil { feed.remix(after: currentIndex, keepAll: true) }
-                await feed.loadMore(bridge)
+                // 冷启动先把缓存里的当前条挂上播放器，联网拉推荐放后台。
+                // 原来 await loadMore 会堵住 focusCurrent：接口没回来连缓存视频都不起播。
                 if currentID == nil { currentID = feed.items.first?.id }
                 focusCurrent()
+                Task { @MainActor in
+                    await feed.loadMore(bridge)
+                    if currentID == nil { currentID = feed.items.first?.id }
+                }
             }
             #if DEBUG
             // 用真实作品详情复验元数据显示，不造预览数据、不做账号互动。
@@ -2517,6 +2522,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                            })
             } else if tab == .follow {
                 DYFollowFeed(bridge: bridge, insets: insets, active: tab == .follow && web == nil && !overlayOpen,
+                             sharedPreloader: preloader,
                              onAuthor: { a in authorTarget = a.author },
                              onLogin: { showAppLogin = true },
                              onToast: { showToast($0) }, onComments: { item in
@@ -2557,8 +2563,13 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             }
         }
         .onChange(of: tab) { _, t in
-            if t == .recommend { focusCurrent() } else { preloader.clear() }
-            if t != .live { live.stop() }
+            // 关注流复用同一个预热池，切过去不清；只有进直播才收掉短视频播放器。
+            if t == .recommend { focusCurrent() } else if t == .live { preloader.clear() }
+            if t != .live {
+                live.stop()
+                // 从横屏直播间直接切走也要回竖屏，别把直播间的方向锁带到推荐页。
+                if DYLiveOrientation.shared.landscape { DYLiveOrientation.shared.exit() }
+            }
         }
         .onChange(of: live.entered) { _, entered in
             guard !entered, liveFromFeed else { return }
@@ -3569,9 +3580,14 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                 }
                 // 恢复的会话里「当前条之后」是上次的排法：按现在的方向 / 比例重排（当前这条不动）
                 if currentIndex != nil { feed.remix(after: currentIndex, keepAll: true) }
-                await feed.loadMore(bridge)
+                // 冷启动先把缓存里的当前条挂上播放器，联网拉推荐放后台。
+                // 原来 await loadMore 会堵住 focusCurrent：接口没回来连缓存视频都不起播。
                 if currentID == nil { currentID = feed.items.first?.id }
                 focusCurrent()
+                Task { @MainActor in
+                    await feed.loadMore(bridge)
+                    if currentID == nil { currentID = feed.items.first?.id }
+                }
             }
             #if DEBUG
             // 用真实作品详情复验元数据显示，不造预览数据、不做账号互动。
@@ -4078,8 +4094,13 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         // home-indicator inset once, inside each page, rather than twice.
         .ignoresSafeArea(.container)
         .onChange(of: tab) { _, t in
-            if t == .recommend { focusCurrent() } else { preloader.clear() }
-            if t != .live { live.stop() }
+            // 关注流复用同一个预热池，切过去不清；只有进直播才收掉短视频播放器。
+            if t == .recommend { focusCurrent() } else if t == .live { preloader.clear() }
+            if t != .live {
+                live.stop()
+                // 从横屏直播间直接切走也要回竖屏，别把直播间的方向锁带到推荐页。
+                if DYLiveOrientation.shared.landscape { DYLiveOrientation.shared.exit() }
+            }
         }
         .onChange(of: live.entered) { _, entered in
             guard !entered, liveFromFeed else { return }
@@ -4157,6 +4178,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                        } : nil)
         case .follow:
             DYFollowFeed(bridge: bridge, insets: insets, active: audible && web == nil && !overlayOpen,
+                         sharedPreloader: preloader,
                          onAuthor: { a in authorTarget = a.author },
                          onLogin: { showAppLogin = true },
                          onToast: { showToast($0) },
@@ -6726,20 +6748,19 @@ extension DYFeedModel {
         // 启动不再恢复上次会话的条目：抖音播放地址带签名，过一段时间就 403，
         // 拿旧条目起播会一直等到超时（实测有条等了 56.93 秒）。
         // 启动先用「已缓存、还没看过」的本地视频秒开，随后由 loadMore 拉新推荐。
-        if items.isEmpty {
-            let cached = DYVideoCache.pendingSnapshot()
-            if !cached.isEmpty {
-                seedPool(cached)
-                // 先按竖横比例排；比例凑不齐也照原顺序补满——推荐还没拉回来之前，只有这些本地缓存的能播。
-                // 以前凑不齐就停（真机日志：本地有 4 条却只排进 1 条），上滑没有下一条可去，像卡住。
-                let strict = fill(6)
-                if strict < 6 { fill(6 - strict, relaxed: true) }
-                markAccountState(cached)
-                result = (items.first?.id, [:])
-                DYLiveModel.log("DDCACHE 启动从缓存起播 n=\(items.count)/\(cached.count)")
-            }
+        // 冷启动只读一次缓存目录：原来下面又读一遍，启动主线程上白做一次文件扫描。
+        let cached = DYVideoCache.pendingSnapshot()
+        if items.isEmpty, !cached.isEmpty {
+            seedPool(cached)
+            // 先按竖横比例排；比例凑不齐也照原顺序补满——推荐还没拉回来之前，只有这些本地缓存的能播。
+            // 以前凑不齐就停（真机日志：本地有 4 条却只排进 1 条），上滑没有下一条可去，像卡住。
+            let strict = fill(6)
+            if strict < 6 { fill(6 - strict, relaxed: true) }
+            markAccountState(cached)
+            result = (items.first?.id, [:])
+            DYLiveModel.log("DDCACHE 启动从缓存起播 n=\(items.count)/\(cached.count)")
         }
-        seedPool(DYVideoCache.pendingSnapshot())
+        seedPool(cached)
         return result
     }
 
