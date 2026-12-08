@@ -2564,6 +2564,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         }
         .onChange(of: tab) { _, t in
             // 关注流复用同一个预热池，切过去不清；只有进直播才收掉短视频播放器。
+            if t == .follow { DYImmersiveState.shared.on = false }
             if t == .recommend { focusCurrent() } else if t == .live { preloader.clear() }
             if t != .live {
                 live.stop()
@@ -4094,7 +4095,10 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         // home-indicator inset once, inside each page, rather than twice.
         .ignoresSafeArea(.container)
         .onChange(of: tab) { _, t in
+            // 经典界面的清屏状态也跟着重置，进关注一定看得见按钮。
+            if t == .follow { cleanScreen = false }
             // 关注流复用同一个预热池，切过去不清；只有进直播才收掉短视频播放器。
+            if t == .follow { DYImmersiveState.shared.on = false }
             if t == .recommend { focusCurrent() } else if t == .live { preloader.clear() }
             if t != .live {
                 live.stop()
