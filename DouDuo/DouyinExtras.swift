@@ -3438,6 +3438,13 @@ struct DYFollowFeed: View {
                 .scrollPosition(id: $scrollPos, anchor: .center)
                 .onAppear { scrollPos = currentID.wrappedValue }
                 .onChange(of: currentID.wrappedValue) { _, new in if scrollPos != new { scrollPos = new } }
+                // 兜底：分页代理偶尔没回调 didSettle，滚动已经停在新一页但 currentID 还是旧的，
+                // 那一页就永远 active=false（黑屏、拖进度条不播）。以 scrollPos 为准补一次。
+                .onChange(of: scrollPos) { _, new in
+                    guard let new, m.items.contains(where: { $0.id == new }),
+                          currentID.wrappedValue != new else { return }
+                    currentID.wrappedValue = new
+                }
                 .scrollIndicators(.hidden)
                 .ignoresSafeArea()
             }
@@ -3507,6 +3514,12 @@ struct DYFollowFeed: View {
         // 再次点顶部「关注」= 手动刷新；不需要额外按钮。
         .onReceive(NotificationCenter.default.publisher(for: .dyRefreshFollowFeed)) { _ in
             Task { await refreshFollow() }
+        }
+        // 用户在看得见但不是当前条的页面上拖了进度条：把它切成当前条，松手才会真的播。
+        .onReceive(NotificationCenter.default.publisher(for: .dyRequestActivateVideo)) { note in
+            guard let id = note.object as? String, m.items.contains(where: { $0.id == id }),
+                  currentID.wrappedValue != id else { return }
+            currentID.wrappedValue = id
         }
         // 关注页只放关注作品。关注主播开播统一走直播页的「我的关注」。
         .onChange(of: active) { _, a in if !a, sharedPreloader == nil { ownedPreloader.clear() } }
