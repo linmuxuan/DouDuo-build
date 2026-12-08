@@ -31,6 +31,9 @@ struct DYSettingsScreen: View {
     @AppStorage(DYVideoQuality.cellularKey) private var cellularQuality = DYVideoQuality.auto.rawValue
     @State private var cacheBytes: Int64?
     @State private var feedback = FCFeedbackStore.shared
+    /// 诊断日志：生成后就地变成分享入口，不用再找文件。
+    @State private var diagnosticsURL: URL?
+    @State private var diagnosticsBusy = false
 
     private var accent: Color { theme.accent.color(for: scheme) }
     private var ambientOn: Binding<Bool> {
@@ -191,6 +194,37 @@ struct DYSettingsScreen: View {
                     }
                     .accessibilityIdentifier("settings.storage")
                 } header: { Text("存储") }
+
+                Section {
+                    if let diagnosticsURL {
+                        ShareLink(item: diagnosticsURL,
+                                  preview: SharePreview("DouDuo 诊断日志", image: Image(systemName: "doc.text.magnifyingglass"))) {
+                            DDSettingRow(icon: "doc.text.magnifyingglass", tint: DDSettingTint.blue,
+                                         title: "发送诊断日志", subtitle: "已生成，点这里发给开发者") { EmptyView() }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("settings.diagnostics.share")
+                    } else {
+                        Button {
+                            guard !diagnosticsBusy else { return }
+                            diagnosticsBusy = true
+                            Task {
+                                diagnosticsURL = await DYDiagnosticsExport.makeFile()
+                                diagnosticsBusy = false
+                            }
+                        } label: {
+                            DDSettingRow(icon: "doc.text.magnifyingglass", tint: DDSettingTint.blue,
+                                         title: "导出诊断日志",
+                                         subtitle: diagnosticsBusy ? "正在生成…" : "生成日志文件，可直接发微信 / 邮件") {
+                                if diagnosticsBusy { ProgressView().controlSize(.small) } else { EmptyView() }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("settings.diagnostics.export")
+                    }
+                } header: { Text("诊断") } footer: {
+                    Text("只包含运行记录、机型与系统版本，不含登录凭据；最多最近 \(DYDiagnosticsExport.maxLines) 行。遇到卡顿/加载失败时，复现一次再导出最有帮助。")
+                }
 
                 Section {
                     NavigationLink { FCFeedbackScreen() } label: {
