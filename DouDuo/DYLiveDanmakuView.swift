@@ -159,18 +159,13 @@ final class DYLiveDanmakuUIView: UIView {
     /// 只拼正文：[表情] 用官方表情图，不加昵称/徽章
     private func attributed(_ e: DYLiveIMEvent) -> NSAttributedString {
         let imgs = MainActor.assumeIsolated { DYEmojiStore.shared.images }
-        let shadow = NSShadow()
-        // 去掉胶囊底色后，靠双层暗影在亮画面上描出字：近处一层硬边 + 外围一层柔光。
-        shadow.shadowColor = UIColor.black.withAlphaComponent(0.95)
-        shadow.shadowBlurRadius = 2.5
-        shadow.shadowOffset = CGSize(width: 0, height: 1)
+        // 白字 + 实心黑描边，不画阴影：模糊暗影叠在深色画面上会发灰发脏。
+        // 负的 strokeWidth 把描边画在字外沿，不吞白字本体。
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: fontSize, weight: .semibold),
+            .font: UIFont.systemFont(ofSize: fontSize, weight: .bold),
             .foregroundColor: UIColor.white,
-            // 负值描边画在字外沿，不吞白字本体；配一层暗影，白底画面也看得清。
-            .strokeColor: UIColor.black.withAlphaComponent(0.7),
-            .strokeWidth: -1.6,
-            .shadow: shadow,
+            .strokeColor: UIColor.black,
+            .strokeWidth: -2.4,
         ]
         let out = NSMutableAttributedString()
         let s = e.text
