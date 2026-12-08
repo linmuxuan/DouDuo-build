@@ -538,8 +538,10 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
 
     private static func makeSession() -> URLSession {
         let c = URLSessionConfiguration.default
-        c.httpMaximumConnectionsPerHost = 6
-        c.timeoutIntervalForRequest = 20
+        // 6 正好等于「当前条 + 5 条预热」的连接数，再多一个请求就只能排队，
+        // 日志里 12:07 那批 -1200/-1001 超时就是排到 20 秒被掐掉。放到 8 留出余量。
+        c.httpMaximumConnectionsPerHost = 8
+        c.timeoutIntervalForRequest = 25
         c.urlCache = nil
         c.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: c)
