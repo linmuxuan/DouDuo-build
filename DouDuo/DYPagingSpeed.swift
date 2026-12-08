@@ -206,8 +206,6 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
     private var earlyFired = false
     private var writing = false
     private var jumpFixes = 0
-    /// 每条被拦次数（同一条拦太多就放行，避免永久卡住）
-    private var blockedCount: [String: Int] = [:]
     private var target: CGPoint?
     private var start = CGPoint.zero
     private var startTime: CFTimeInterval = 0
@@ -308,18 +306,10 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
         // 只拦「往前翻」；往回翻是看过的，直接放行
         let curIndex = baseIndex ?? index
         if index > curIndex, !DYReadiness.isReady(items[index]) {
-            let id = items[index]
-            blockedCount[id, default: 0] += 1
-            // 同一条拦了 3 次还没就绪，就放行（可能是地址失效/长视频加载慢；宁可黑一下也不能把人卡死）
-            if blockedCount[id, default: 0] <= 3 {
-                let curY = CGFloat(curIndex) * scrollView.bounds.height - scrollView.adjustedContentInset.top
-                targetID = items[curIndex]
-                target = CGPoint(x: scrollView.contentOffset.x, y: curY)
-                targetContentOffset.pointee = scrollView.contentOffset
-                DYLiveModel.log("DDBLOCK next=\(id.suffix(4)) 未就绪，弹回当前页 #\(blockedCount[id, default: 0])")
-                return
-            }
-            DYLiveModel.log("DDFORCE next=\(id.suffix(4)) 拦了 3 次仍未就绪，放行")
+            // 不再弹回：以前未就绪会把人挡回原页，目标页永远不 active →
+            // 画面黑着、上一条的音频还在放（用户反馈的「黑屏 + 上一条声音」就是这么来的）。
+            // 放行后页面自己会 setup 并起播，最多黑一下，比卡住不动强。
+            DYLiveModel.log("DDFORCE next=\(items[index].suffix(4)) 未就绪直接放行")
         }
         targetID = items[index]
         target = targetContentOffset.pointee
