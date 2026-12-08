@@ -198,8 +198,11 @@ extension DouyinBridge {
 
     func followFeed(cursor: String) async throws -> (items: [DYAweme], cursor: String, hasMore: Bool) {
         // 未登录时抖音的关注流接口不报错，会塞推荐内容（游客兜底）。
-        // 必须先确认登录态，否则「关注」页会显示一堆不是关注的人。
-        if cursor == "0" { _ = try await selfProfile() }
+        // 只查本地 cookie 的 sessionid：以前先打一次 selfProfile，关注页首屏白等 0.3~1 秒。
+        if cursor == "0" {
+            let logged = await DYLoginState.hasSession()
+            if !logged { throw DYError.bad("抖音未登录：请在「我的」中登录后重试") }
+        }
         let r = try await list(Self.followJS, ["cursor": cursor])
         #if DEBUG
         if cursor == "0" {
