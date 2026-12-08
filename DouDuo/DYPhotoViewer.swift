@@ -239,8 +239,11 @@ final class DYPhotoPage: UIViewController, UIScrollViewDelegate, UIGestureRecogn
                 // 内嵌 base64（私信图片缩略图）：直接解码
                 data = Data(base64Encoded: String(raw[raw.index(after: comma)...]), options: .ignoreUnknownCharacters)
             } else {
-                // 私信图片缓存里存的可能是加密原图（网页解密后才画出来），解不出图就当没缓存
-                data = DYChatImageCache.shared.cachedData(for: raw).flatMap { UIImage(data: $0) != nil ? $0 : nil }
+                // 私信图片缓存里存的可能是加密原图（网页解密后才画出来），解不出图就当没缓存。
+                // 读盘 + 解码放后台：原来在 @MainActor 的 Task 里同步读，打开大图会先卡一下。
+                data = await Task.detached(priority: .userInitiated) {
+                    DYChatImageCache.shared.cachedData(for: raw).flatMap { UIImage(data: $0) != nil ? $0 : nil }
+                }.value
                 if data == nil { DYLiveModel.log("DDPHOTO cache miss-or-undecodable") }
             }
             if data == nil, url.scheme != "data", let u = URL(string: raw) {

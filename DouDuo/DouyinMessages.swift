@@ -177,6 +177,11 @@ final class DYMessageCache: ObservableObject {
     private var refreshing = Set<String>()
     private var friendsRefreshing = Set<String>()
     private var lastSavedData: Data?
+    /// 缓存落盘：JSON 编码 + 原子写全部放并发队列，主线程不再被几百 KB 的编码/写盘卡住。
+    /// 同一时刻只跑一次，期间新的 save() 只更新「待写快照」，结束时写最新那份。
+    private let saveQueue = DispatchQueue(label: "ddmsgcache.save", qos: .utility)
+    private var savePending: Snapshot?
+    private var saveRunning = false
     private var file: URL? {
         #if DEBUG
         if DYMessageFixture.enabled { return nil }
@@ -247,7 +252,21 @@ final class DYMessageCache: ObservableObject {
         scopeGeneration &+= 1
         var fresh = Snapshot(); fresh.v = Snapshot.currentV
         snapshot = fresh; lastSavedData = nil
-        if let file, let data = try? Data(contentsOf: file), var cached = try? JSONDecoder().decode(Snapshot.self, from: data) {
+        // 读盘 + JSON 解码放后台：快照含会话、好友与各分组通知，几百 KB～几 MB，
+        // 原来在主线程同步读，是「点信息页先卡一下」的另一半来源。
+        var loaded: (snapshot: Snapshot, data: Data)?
+        if let file {
+            loaded = await Task.detached(priority: .userInitiated) { () -> (Snapshot, Data)? in
+                guard let data = try? Data(contentsOf: file),
+                      let snap = try? JSONDecoder().decode(Snapshot.self, from: data) else { return nil }
+                return (snap, data)
+            }.value
+        }
+        // 解码期间又切了账号（退出/换号）：这次读到的快照属于上一个账号，整份作废
+        guard scope == next else { scopeCheckedAt = .distantPast; return }
+        if let loaded {
+            var cached = loaded.snapshot
+            let data = loaded.data
             if cached.v < Snapshot.currentV {
                 // 旧缓存的评论通知没有 images 字段且 refresh 不会重取老通知：作废消息页重拉（朋友/会话历史保留）
                 cached.pages = [:]
@@ -284,13 +303,36 @@ final class DYMessageCache: ObservableObject {
     }
     func retainChat() { retainedChatWeb = chatModel.web }
     func save() {
-        let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
-        guard let file, let data = try? encoder.encode(snapshot), data != lastSavedData else { return }
-        do {
-            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            lastSavedData = data
-        } catch { DYLiveModel.log("DDMSGCACHE save failed") }
+        guard file != nil else { return }
+        savePending = snapshot
+        startSaveIfNeeded()
+    }
+
+    /// 只在主线程调用（DYMessageCache 是 @MainActor）
+    private func startSaveIfNeeded() {
+        guard !saveRunning, let snap = savePending, let url = file else { return }
+        saveRunning = true
+        savePending = nil
+        let previous = lastSavedData
+        saveQueue.async { [weak self] in
+            let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
+            let data = try? encoder.encode(snap)
+            if let data, data != previous {
+                do {
+                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                } catch { DYLiveModel.log("DDMSGCACHE save failed") }
+            }
+            DispatchQueue.main.async {
+                // 回到主线程才能碰 @MainActor 状态（assumeIsolated 是本工程在 GCD 回调里统一的写法）
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let data, data != previous { self.lastSavedData = data }
+                    self.saveRunning = false
+                    if self.savePending != nil { self.startSaveIfNeeded() }
+                }
+            }
+        }
     }
     func page(_ group: Int) -> DYCachedNoticePage? { snapshot.pages[String(group)] }
     func refresh(_ group: Int, bridge: DouyinBridge) async throws -> DYCachedNoticePage {

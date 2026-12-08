@@ -55,7 +55,7 @@ final class DYChatImageCache {
         return hash
     }
 
-    private func file(_ key: String) -> URL { dir.appendingPathComponent(key) }
+    nonisolated private func file(_ key: String) -> URL { dir.appendingPathComponent(key) }
 
     /// ddimg://img/?u=<原地址> → 原地址；不是 ddimg 的原样返回
     nonisolated static func originalURL(_ raw: String?) -> String? {
@@ -63,7 +63,7 @@ final class DYChatImageCache {
         return URLComponents(string: raw)?.queryItems?.first(where: { $0.name == "u" })?.value ?? raw
     }
 
-    func cachedData(for raw: String) -> Data? {
+    nonisolated func cachedData(for raw: String) -> Data? {
         guard let k = Self.key(for: raw) else { return nil }
         let f = file(k)
         guard let data = try? Data(contentsOf: f), !data.isEmpty else { return nil }
@@ -124,12 +124,6 @@ final class DYChatImageSchemeHandler: NSObject, WKURLSchemeHandler {
             task.didFailWithError(URLError(.badURL))
             return
         }
-        if let data = DYChatImageCache.shared.cachedData(for: original) {
-            Self.hits += 1
-            if Self.hits % 20 == 0 { DYLiveModel.log("DDCHATIMG hit=\(Self.hits) miss=\(Self.misses)") }
-            respond(task, url: url, data: data, fromCache: true)
-            return
-        }
         Self.misses += 1
         var req = URLRequest(url: URL(string: original) ?? url)
         req.setValue("https://www.douyin.com/", forHTTPHeaderField: "Referer")
@@ -138,6 +132,14 @@ final class DYChatImageSchemeHandler: NSObject, WKURLSchemeHandler {
         let key = original
         let session = URLSession.shared
         queue.async {
+            // 磁盘读（以及回写修改时间）放到队列：原来在主线程同步读，聊天页滚动时每张图都卡一下
+            if let cached = DYChatImageCache.shared.cachedData(for: key) {
+                Self.hits += 1
+                DispatchQueue.main.async {
+                    self.respond(task, url: url, data: cached, fromCache: true)
+                }
+                return
+            }
             let sem = DispatchSemaphore(value: 0)
             var payload: Data?
             var code = 404

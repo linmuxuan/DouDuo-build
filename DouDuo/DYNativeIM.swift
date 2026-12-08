@@ -252,6 +252,32 @@ struct DYIMUser: Codable, Equatable {
     var follower: Int? = nil
 }
 
+/// 一条已发出消息在服务端的可见状态。回执只说明「服务端收下了」，不代表对方能看到。
+enum DYIMDelivery: String {
+    /// 服务端有我这条，且对方可见（status 正常 + 不在 s:invisible 名单里）
+    case delivered
+    /// 服务端有我这条，但对方看不到（审核中 / status=1 / s:visible 只列了自己）
+    case held
+    /// 服务端查不到我这条（回执是假的，或消息被丢弃）
+    case missing
+}
+
+/// 一次发送的凭据：服务端 id + 自己生成的 client_message_id，用来做精确核对
+struct DYIMSendResult {
+    let serverID: UInt64
+    let clientID: String
+    let sentAt: UInt64
+}
+
+/// 发送前的聊天记录基线。
+/// 回读核对时必须把「发送前就已经存在的消息」排除掉，否则正文相同的旧消息（例如昨天/今天早些时候
+/// 也发过「打个卡」）会被当成这一次发送成功的证据——这正是「界面显示成功、对方其实没收到」的来源之一。
+struct DYIMMessageBaseline {
+    let serverIDs: Set<UInt64>
+    let clientIDs: Set<String>
+    static let empty = DYIMMessageBaseline(serverIDs: [], clientIDs: [])
+}
+
 enum DYIMError: LocalizedError {
     case noLogin, badResponse(String), rejected(String), unconfirmed
     var errorDescription: String? {
@@ -559,7 +585,7 @@ final class DYNativeIM {
         return inner
     }
 
-    private static func conversation(_ raw: Data) -> DYIMConversation? {
+    nonisolated private static func conversation(_ raw: Data) -> DYIMConversation? {
         guard let f = DYPB.decode(raw), let id = f.string(1), !id.isEmpty else { return nil }
         let core = f.sub(50), setting = f.sub(51)
         var c = DYIMConversation(id: id, shortID: f.int(2) ?? 0, type: Int(f.int(3) ?? 0),
@@ -583,7 +609,7 @@ final class DYNativeIM {
     }
 
     /// MessageBody（字段号取自官方网页 IM SDK 的 protobuf 定义）
-    static func message(_ raw: Data) -> DYIMMessage? {
+    nonisolated static func message(_ raw: Data) -> DYIMMessage? {
         guard let f = DYPB.decode(raw) else { return nil }
         var m = DYIMMessage(serverID: f.int(3) ?? 0, type: Int(f.int(6) ?? 0), sender: f.int(7) ?? 0,
                             createdMS: f.int(10) ?? 0, content: f.string(8) ?? "")
@@ -596,7 +622,7 @@ final class DYNativeIM {
     }
 
     /// protobuf map<string,string>（每项是 {1: key, 2: value}）
-    static func map(_ values: [DYPB.Value]?) -> [String: String] {
+    nonisolated static func map(_ values: [DYPB.Value]?) -> [String: String] {
         var out: [String: String] = [:]
         for e in values ?? [] {
             guard let kv = e.data.flatMap(DYPB.decode), let k = kv.string(1) else { continue }
@@ -622,16 +648,25 @@ final class DYNativeIM {
             let payload = (cursor > 0 ? DYPB.field(1, cursor) : Data()) + DYPB.field(2, UInt64(page))
                 + DYPB.field(3, 50) + DYPB.field(4, 5)
             let body = try await call(.initSync, payload)
-            for item in body[1] ?? [] {
-                #if DEBUG
-                if debugLastInitItem == nil { debugLastInitItem = item.data }
-                #endif
-                let entry = item.data.flatMap(DYPB.decode)
-                guard let head = entry?.data(1), var c = Self.conversation(head),
-                      seen.insert(c.id).inserted else { continue }
+            let raws = (body[1] ?? []).compactMap { $0.data }
+            #if DEBUG
+            if debugLastInitItem == nil { debugLastInitItem = raws.first }
+            #endif
+            // protobuf 解析放后台：一页 50 个会话 × 5 条消息，主线程解析会在进私信页时卡一下
+            let me = selfUID
+            let decoded = await Task.detached(priority: .userInitiated) { () -> [(DYIMConversation, [DYIMMessage])] in
+                raws.compactMap { raw -> (DYIMConversation, [DYIMMessage])? in
+                    guard let entry = DYPB.decode(raw), let head = entry.data(1),
+                          let c = Self.conversation(head) else { return nil }
+                    return (c, (entry[2] ?? []).compactMap { $0.data.flatMap(Self.message) })
+                }
+            }.value
+            for item in decoded {
+                var c = item.0
+                guard seen.insert(c.id).inserted else { continue }
                 // 2 = 该会话随 init 下发的消息（可能多条、顺序不定）：取时间最新的一条
-                let msgs = (entry?[2] ?? []).compactMap { $0.data.flatMap(Self.message) }
-                let shown = msgs.filter { $0.visible(to: selfUID) }
+                let msgs = item.1
+                let shown = msgs.filter { $0.visible(to: me) }
                 if let last = shown.max(by: { $0.createdMS < $1.createdMS }) { c.last = last }
                 c.onlySystem = !shown.contains { !$0.isSystem }
                 #if DEBUG
@@ -741,6 +776,12 @@ final class DYNativeIM {
     /// - 明确被拒 → .rejected（可重发）
     /// - 请求已发出但回执不完整 / 网络在发送中断 → .unconfirmed（不许自动重发）
     func sendText(_ text: String, to conversationID: String) async throws -> UInt64 {
+        try await sendTextReceipt(text, to: conversationID).serverID
+    }
+
+    /// 同 `sendText`，但把 client_message_id 一起带出来：自动发送要靠它区分「我这条」和「今天早些时候同文的另一条」。
+    func sendTextReceipt(_ text: String, to conversationID: String,
+                         baseline: DYIMMessageBaseline = .empty) async throws -> DYIMSendResult {
         guard var c = try await conversation(conversationID) else { throw DYIMError.badResponse("找不到会话") }
         // 每次发送前都刷新会话拿最新发送票据（缓存票据会过期，过期时服务端回 status=1）
         do { c = try await refresh(c) } catch {
@@ -769,9 +810,9 @@ final class DYNativeIM {
         } catch let e as DYIMError {
             DYLiveModel.log("DDNATIVEIM send fail \(e)")
             if case .badResponse = e {
-                if let found = await readBack(c, text: text, since: sentAt) {
+                if let found = await readBack(c, text: text, clientID: clientID, since: sentAt, baseline: baseline) {
                     DYLiveModel.log("DDNATIVEIM send confirmed-by-readback after=badResponse")
-                    return found
+                    return DYIMSendResult(serverID: found, clientID: clientID, sentAt: sentAt)
                 }
                 throw DYIMError.unconfirmed
             }
@@ -779,7 +820,9 @@ final class DYNativeIM {
         } catch {
             // 网络在发送过程中断：服务器可能已经收到
             DYLiveModel.log("DDNATIVEIM send net-error \((error as NSError).code)")
-            if let found = await readBack(c, text: text, since: sentAt) { return found }
+            if let found = await readBack(c, text: text, clientID: clientID, since: sentAt, baseline: baseline) {
+                return DYIMSendResult(serverID: found, clientID: clientID, sentAt: sentAt)
+            }
             throw DYIMError.unconfirmed
         }
         DYLiveModel.log("DDNATIVEIM send-ack shape=\(body.keys.sorted().map(String.init).joined(separator: ","))")
@@ -788,13 +831,46 @@ final class DYNativeIM {
         let status = body.int(3) ?? 0, extra = body.int(5) ?? 0
         DYLiveModel.log("DDNATIVEIM send server=\(serverID > 0) echo=\(echoed == clientID) status=\(status)/\(extra)")
         if status != 0 || extra != 0 { throw DYIMError.rejected("\(status)/\(extra)") }
-        if serverID > 0, echoed == clientID { return serverID }
-        // 回执不完整：回读聊天记录确认（找我自己在发送之后发的、正文一致的那条）
-        if let found = await readBack(c, text: text, since: sentAt) {
+        if serverID > 0, echoed == clientID { return DYIMSendResult(serverID: serverID, clientID: clientID, sentAt: sentAt) }
+        // 回执不完整：回读聊天记录确认（找我自己在发送之后发的、正文一致的新消息）
+        if let found = await readBack(c, text: text, clientID: clientID, since: sentAt, baseline: baseline) {
             DYLiveModel.log("DDNATIVEIM send confirmed-by-readback")
-            return found
+            return DYIMSendResult(serverID: found, clientID: clientID, sentAt: sentAt)
         }
         throw DYIMError.unconfirmed
+    }
+
+    /// 发出后核对「对方是否看得到」：
+    /// - 按 client_message_id 精确找（正文相同不算，免得把今天早些时候那条当成这次的成功）
+    /// - status=1（服务端禁用）、peer 不在 s:visible 名单里 → held，不能报成功
+    func deliveryState(_ c: DYIMConversation, clientID: String, text: String, since: UInt64,
+                       baseline: DYIMMessageBaseline = .empty, attempts: Int = 3) async -> DYIMDelivery {
+        var sawHeld = false
+        for attempt in 0..<max(1, attempts) {
+            if attempt > 0 { try? await Task.sleep(nanoseconds: 800_000_000) }
+            guard let rows = try? await recentMessages(c, limit: 30) else { continue }
+            let mine = rows.filter { $0.sender == selfUID && selfUID > 0 && !baseline.serverIDs.contains($0.serverID) }
+            let hit = mine.first { $0.clientID == clientID && !clientID.isEmpty }
+                ?? mine.filter { $0.text == text && $0.createdMS + 1500 >= since && !baseline.clientIDs.contains($0.clientID) }
+                    .max(by: { $0.createdMS < $1.createdMS })
+            guard let m = hit else { continue }
+            // 服务端只回了 id、消息体还查不到：先按「未确认」继续等
+            guard m.serverID > 0 else { sawHeld = true; continue }
+            // 任何非 0 status 都不是正常消息（1 = 服务端禁用/审核中）
+            guard m.status == 0 else {
+                sawHeld = true
+                DYLiveModel.log("DDNATIVEIM delivery held status=\(m.status) server=\(m.serverID > 0)")
+                continue
+            }
+            let peer = c.peerUID
+            if peer > 0, !m.visible(to: peer) {
+                sawHeld = true
+                DYLiveModel.log("DDNATIVEIM delivery held invisible-to-peer visible=\(m.ext["s:visible"] ?? "-") invisible=\(m.ext["s:invisible"] ?? "-")")
+                continue
+            }
+            return .delivered
+        }
+        return sawHeld ? .held : .missing
     }
 
     /// 删除会话（官方私信页 MarkConversationDelete：cmd 603 / v1/conversation/delete，
@@ -815,12 +891,23 @@ final class DYNativeIM {
         conversations.removeValue(forKey: c.id)
     }
 
-    /// 发送后回读：最多 3 次、间隔 0.8 秒
-    private func readBack(_ c: DYIMConversation, text: String, since: UInt64) async -> UInt64? {
+    /// 发送后回读：最多 3 次、间隔 0.8 秒。
+    /// 先按 client_message_id 精确匹配；服务端没回这个 ext 时再退回「同文 + 时间窗」，
+    /// 并且一律排除：发送前就存在的消息（基线）、任何非 0 status（审核中/禁用）、没有服务端 id 的消息。
+    private func readBack(_ c: DYIMConversation, text: String, clientID: String, since: UInt64,
+                          baseline: DYIMMessageBaseline) async -> UInt64? {
         for attempt in 0..<3 {
             if attempt > 0 { try? await Task.sleep(nanoseconds: 800_000_000) }
-            guard let rows = try? await recentMessages(c, limit: 10) else { continue }
-            if let m = rows.first(where: { $0.sender == selfUID && selfUID > 0 && $0.createdMS + 2000 >= since && $0.text == text }) {
+            guard let rows = try? await recentMessages(c, limit: 30) else { continue }
+            let mine = rows.filter {
+                $0.sender == selfUID && selfUID > 0 && $0.status == 0 && $0.serverID > 0
+                    && !baseline.serverIDs.contains($0.serverID)
+            }
+            if let m = mine.first(where: { $0.clientID == clientID && !clientID.isEmpty }) {
+                return m.serverID
+            }
+            if let m = mine.filter({ $0.text == text && $0.createdMS + 1500 >= since && !baseline.clientIDs.contains($0.clientID) })
+                .max(by: { $0.createdMS < $1.createdMS }) {
                 return m.serverID
             }
         }

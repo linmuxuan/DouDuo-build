@@ -263,12 +263,15 @@ struct DYNativeChatView: View {
     @ViewBuilder
     private func bubbleRow(_ m: DYIMMessage) -> some View {
         let mine = m.sender == model.selfUID && model.selfUID > 0
-        if case .system(let t) = m.body {
+        // 一条消息只解析一次内容：以前这里解一次判 isSystem，content() 里再解一次——
+        // 滚动时每条消息每次 body 求值都要多付一次 JSONSerialization，一屏 20 条就是 20 次白解析。
+        let body = m.body
+        if case .system(let t) = body {
             Text(t).font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
         } else {
             HStack(alignment: .top, spacing: 8) {
                 if mine { Spacer(minLength: 48) } else { avatar(for: m) }
-                content(m, mine: mine)
+                content(m, mine: mine, body: body)
                     .opacity(m.status == -1 ? 0.6 : 1)
                 if mine { avatarMine } else { Spacer(minLength: 48) }
             }
@@ -298,8 +301,8 @@ struct DYNativeChatView: View {
     }
 
     @ViewBuilder
-    private func content(_ m: DYIMMessage, mine: Bool) -> some View {
-        switch m.body {
+    private func content(_ m: DYIMMessage, mine: Bool, body: DYIMMessage.Body) -> some View {
+        switch body {
         case .text(let t):
             emojiStore.rich(t)
                 .font(.body)
@@ -372,12 +375,11 @@ struct DYNativeChatView: View {
 
     static func timeLabel(_ ms: UInt64) -> String {
         let d = Date(timeIntervalSince1970: Double(ms) / 1000), cal = Calendar.current
-        let f = DateFormatter(); f.locale = Locale(identifier: "zh_CN")
-        if cal.isDateInToday(d) { f.dateFormat = "HH:mm" }
-        else if cal.isDateInYesterday(d) { f.dateFormat = "昨天 HH:mm" }
-        else if cal.component(.year, from: d) == cal.component(.year, from: Date()) { f.dateFormat = "M月d日 HH:mm" }
-        else { f.dateFormat = "yyyy年M月d日 HH:mm" }
-        return f.string(from: d)
+        // DateFormatter 初始化一次约 0.3ms（含区历/语言表建立），聊天页每次时间分隔都现建一个纯属浪费
+        if cal.isDateInToday(d) { return DYTimeLabel.hhmm.string(from: d) }
+        if cal.isDateInYesterday(d) { return DYTimeLabel.yesterday.string(from: d) }
+        if cal.component(.year, from: d) == cal.component(.year, from: Date()) { return DYTimeLabel.sameYear.string(from: d) }
+        return DYTimeLabel.otherYear.string(from: d)
     }
 }
 
