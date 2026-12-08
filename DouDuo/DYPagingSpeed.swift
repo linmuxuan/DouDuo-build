@@ -1,6 +1,13 @@
 import SwiftUI
 import UIKit
 
+extension Notification.Name {
+    /// 用户在某个「看得见但不是当前条」的页面上拖了进度条：请分页器把这一条切成当前条。
+    /// 不切的话 playbackIsActive=false，seek 会被 canControlPlayback 拦掉，表现就是
+    /// 预览小图能出来、松手却怎么都不播。
+    static let dyRequestActivateVideo = Notification.Name("dyRequestActivateVideo")
+}
+
 /// Short-video paging only. Standard leaves SwiftUI's delegate and animation untouched.
 enum DYPagingSpeed: String, CaseIterable, Identifiable {
     static let key = "douyin_paging_speed_v1"
