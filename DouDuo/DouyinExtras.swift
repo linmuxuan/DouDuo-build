@@ -3356,6 +3356,8 @@ struct DYFollowFeed: View {
     @ObservedObject var bridge: DouyinBridge
     let insets: EdgeInsets
     let active: Bool
+    /// 跟推荐流共用预热池：从推荐切到关注时，后面 5 条已经建好，不用重新预热。
+    var sharedPreloader: DYPreloader? = nil
     let onAuthor: (DYAweme) -> Void
     let onLogin: () -> Void
     let onToast: (String) -> Void
@@ -3367,8 +3369,6 @@ struct DYFollowFeed: View {
     var preservedSelection: Binding<String?>? = nil
     var onChannelDrag: ((CGFloat, CGFloat) -> Void)? = nil
     var onChannelDragEnd: ((CGFloat, CGFloat, CGFloat, Bool) -> Void)? = nil
-    /// 跟推荐流共用预热池：从推荐切到关注时，后面 5 条已经建好，不用重新预热。
-    var sharedPreloader: DYPreloader? = nil
     @Environment(\.appTheme) private var theme
     @Environment(\.colorScheme) private var scheme
     @StateObject private var ownedList = DYPagedModelHolder()
