@@ -3347,6 +3347,11 @@ private struct DYAuthorPlay: Identifiable {
 
 // MARK: - 关注流
 
+extension Notification.Name {
+    /// 已在关注页时再次点顶部「关注」：不新增刷新按钮，直接重拉第一页。
+    static let dyRefreshFollowFeed = Notification.Name("dyRefreshFollowFeed")
+}
+
 struct DYFollowFeed: View {
     @ObservedObject var bridge: DouyinBridge
     let insets: EdgeInsets
@@ -3362,6 +3367,8 @@ struct DYFollowFeed: View {
     var preservedSelection: Binding<String?>? = nil
     var onChannelDrag: ((CGFloat, CGFloat) -> Void)? = nil
     var onChannelDragEnd: ((CGFloat, CGFloat, CGFloat, Bool) -> Void)? = nil
+    /// 跟推荐流共用预热池：从推荐切到关注时，后面 5 条已经建好，不用重新预热。
+    var sharedPreloader: DYPreloader? = nil
     @Environment(\.appTheme) private var theme
     @Environment(\.colorScheme) private var scheme
     @StateObject private var ownedList = DYPagedModelHolder()
@@ -3370,7 +3377,8 @@ struct DYFollowFeed: View {
     private var currentID: Binding<String?> { preservedSelection ?? $ownedID }
     /// 同上：滚动位置与「当前条」分开，停住才切当前条
     @State private var scrollPos: String?
-    @State private var preloader = DYPreloader()
+    @State private var ownedPreloader = DYPreloader()
+    private var preloader: DYPreloader { sharedPreloader ?? ownedPreloader }
     @State private var resume: [String: Double] = [:]
     @State private var likedState: [String: Bool] = [:]
     @State private var collected: Set<String> = []
@@ -3470,10 +3478,15 @@ struct DYFollowFeed: View {
             if new == nil, let old, m.items.contains(where: { $0.id == old }) { currentID.wrappedValue = old; return }
             guard let i = m.items.firstIndex(where: { $0.id == new }) else { return }
             preloader.update(m.items, current: i)
-            if i >= m.items.count - 4 { Task { await m.loadMore() } }
+            // 跟推荐流同一阈值：后面不足 6 条就补，快划时不会等到只剩 4 条才拉。
+            if i >= m.items.count - 6 { Task { await m.loadMore() } }
+        }
+        // 再次点顶部「关注」= 手动刷新；不需要额外按钮。
+        .onReceive(NotificationCenter.default.publisher(for: .dyRefreshFollowFeed)) { _ in
+            Task { await refreshFollow() }
         }
         // 关注页只放关注作品。关注主播开播统一走直播页的「我的关注」。
-        .onChange(of: active) { _, a in if !a { preloader.clear() } }
+        .onChange(of: active) { _, a in if !a, sharedPreloader == nil { ownedPreloader.clear() } }
         .onReceive(DYLikeSyncCenter.shared.$lastChange) { change in
             if let change {
                 likedState[change.id] = change.liked
@@ -3484,7 +3497,22 @@ struct DYFollowFeed: View {
                 likedState.removeAll()
             }
         }
-        .onDisappear { preloader.clear() }
+        .onDisappear { if sharedPreloader == nil { ownedPreloader.clear() } }
+    }
+
+    /// 重拉关注第一页：旧列表先留着，拉到了再替换；失败的提示由模型自己留存。
+    private func refreshFollow() async {
+        let m = list.model(bridge)
+        guard !m.loading else { return }
+        onToast("正在刷新关注…")
+        await m.refresh(explicit: true)
+        guard !Task.isCancelled, !m.items.isEmpty else { return }
+        if let id = currentID.wrappedValue, m.items.contains(where: { $0.id == id }) {
+            // 还在列表里就停在原视频，不打断播放
+        } else {
+            currentID.wrappedValue = m.items.first?.id
+        }
+        onToast("关注已刷新")
     }
 
     private func like(_ id: String, force: Bool?) {
