@@ -57,6 +57,10 @@ extension DYRecommendFeedHost {
             // 点下去同一帧就出提示：不等 Task 排到下一轮，也不等正在进行的预取
             if !feed.offlinePlayback { feed.showRefreshingToast() }
             Task { await refreshRecommendations() }
+        } else if target == .follow, tab == .follow {
+            // 关注页不再单独摆刷新按钮：已在这个页时再点一次「关注」就重拉第一页。
+            DYLiveModel.log("DDFOLLOW tap selected follow → refresh")
+            NotificationCenter.default.post(name: .dyRefreshFollowFeed, object: nil)
         } else {
             switchTab(target)
         }
