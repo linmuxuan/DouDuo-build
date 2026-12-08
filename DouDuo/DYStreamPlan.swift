@@ -11,6 +11,14 @@ enum DYStreamPlan {
     /// 当前播放的条：比播放位置多下几秒（流量 / 不卡 的平衡点）
     static let lookaheadWiFi: Double = 30
     static let lookaheadCellular: Double = 18
+    /// 长视频（3 分钟以上）码率高、下一段 moov 也大，30/18 秒前瞻偶尔接不上，
+    /// 播放到后半段会等数据。只在长视频上放宽，短视频仍用原值，不多吃流量。
+    static let lookaheadLongWiFi: Double = 45
+    static let lookaheadLongCellular: Double = 26
+    static func lookahead(duration: Double, cellular: Bool) -> Double {
+        guard duration > 180 else { return cellular ? lookaheadCellular : lookaheadWiFi }
+        return cellular ? lookaheadLongCellular : lookaheadLongWiFi
+    }
     /// 预加载（还没划到）的条只要开头几秒：划过去能秒开，没划到就不浪费
     static let headSecondsWiFi: Double = 6
     static let headSecondsCellular: Double = 4
@@ -91,7 +99,7 @@ enum DYStreamPlan {
     /// 播放位置驱动的上限：当前条 = 位置 + 前瞻；非当前条 = 开头 head 秒
     static func horizon(shape: Shape, playhead: Double?, current: Bool, cellular: Bool) -> Int64 {
         let head = cellular ? headSecondsCellular : headSecondsWiFi
-        let ahead = cellular ? lookaheadCellular : lookaheadWiFi
+        let ahead = Self.lookahead(duration: shape.duration, cellular: cellular)
         let seconds = current ? max(head, (playhead ?? 0) + ahead) : head
         let byTime = shape.offset(at: seconds)
         return min(shape.total, max(byTime, shape.mediaStart + max(minimumHeadBytes, minimumMediaBytes)))
@@ -104,7 +112,7 @@ enum DYStreamPlan {
 
     static func topUp(base: Int64, fedEnd: Int64?, buffered: Double?, shape: Shape, cellular: Bool) -> Int64 {
         guard let fedEnd, let buffered, buffered.isFinite else { return base }
-        let short = (cellular ? lookaheadCellular : lookaheadWiFi) - max(0, buffered)
+        let short = Self.lookahead(duration: shape.duration, cellular: cellular) - max(0, buffered)
         guard short > 0 else { return base }
         let extra = fedEnd + Int64(shape.bytesPerSecond * short * 1.5)
         return min(shape.total, max(base, extra))
