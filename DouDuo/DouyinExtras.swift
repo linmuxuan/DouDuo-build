@@ -3473,6 +3473,8 @@ struct DYFollowFeed: View {
             }
             #endif
             if m.items.isEmpty { await m.loadMore() }
+            // 进关注就把第二页也拉回来：原来要划到第 5 条才补，前几条滑动时常常还没下一条可播。
+            if m.hasMore { Task { await m.loadMore() } }
             let restored = DYFollowFeedSelection.restored(preserved: currentID.wrappedValue, ids: m.items.map(\.id))
             if currentID.wrappedValue != restored { currentID.wrappedValue = restored }
         }
