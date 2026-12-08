@@ -2062,6 +2062,42 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         DYImmersiveState.shared.on && tab != .live && !DYPlaybackVisibility.shared.paused
     }
 
+    /// 关注页顶部只留两颗小圆钮：返回推荐、刷新关注。没有页签 / 信息 / 头像。
+    private var followTopControls: some View {
+        VStack {
+            HStack(spacing: 10) {
+                Button { selectTab(.recommend) } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(theme.media.onMedia.color(for: scheme))
+                        .frame(width: 38, height: 38)
+                        .background(.black.opacity(0.3), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("返回推荐")
+                .accessibilityIdentifier("douyin.follow.back")
+
+                Button { NotificationCenter.default.post(name: .dyRefreshFollowFeed, object: nil) } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(theme.media.onMedia.color(for: scheme))
+                        .frame(width: 38, height: 38)
+                        .background(.black.opacity(0.3), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("刷新关注")
+                .accessibilityIdentifier("douyin.follow.refresh")
+
+                Spacer(minLength: 0)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.leading, 16)
+        .padding(.top, topBarTopPadding + 6)
+    }
+
     private var chrome: some View {
         // 关注页强制用常规控件：简洁/极简的全局 rail 在关注页只画出模块入口，
         // 视频按钮靠 preference 上报经常丢失（截图里只剩一颗心），顶部页签也被一起藏掉。
@@ -2071,7 +2107,9 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             layoutRoot
                 .ignoresSafeArea(edges: [.top, .horizontal])
                 .environment(\.dyRootRailTab, (railMode && tab != .live) ? tab : nil)
-            if !railMode, !(tab == .live && (live.clean || live.entered)), !commentsOpen, !immersiveOn {
+            if tab == .follow { followTopControls }
+            // 关注页要干净：顶部不摆「关注 / 推荐 / 直播 / 信息」这一排，只留左上角一颗返回。
+            if !railMode, tab != .follow, !(tab == .live && (live.clean || live.entered)), !commentsOpen, !immersiveOn {
                 VStack(spacing: 6) {
                     topBar
                 }
@@ -2319,6 +2357,13 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             }
         }
         // 开 App 时推荐没拉到（签名还没好 / 网络抖一下）：签名一就绪立刻补拉，之后每 2 秒检查一次（补拉本身 3 秒节流）
+        // 看得见但不是当前条的页面被拖了进度条：切成当前条，松手才会真的播。
+        .onReceive(NotificationCenter.default.publisher(for: .dyRequestActivateVideo)) { note in
+            guard let id = note.object as? String, feed.items.contains(where: { $0.id == id }),
+                  currentID != id else { return }
+            currentID = id
+            scrollID = id
+        }
         .onReceive(bridge.$signReady) { ok in if ok { refillIfStuck(reason: "sign") } }
         .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in refillIfStuck(reason: "timer") }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
@@ -3693,6 +3738,13 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         // 侧栏作者主页与视频并排时，划到下一条视频要换成新视频作者的主页
         .onChange(of: commentAweme?.id) { _, _ in followAuthorPane() }
         // 开 App 时推荐没拉到（签名还没好 / 网络抖一下）：签名一就绪立刻补拉，之后每 2 秒检查一次（补拉本身 3 秒节流）
+        // 看得见但不是当前条的页面被拖了进度条：切成当前条，松手才会真的播。
+        .onReceive(NotificationCenter.default.publisher(for: .dyRequestActivateVideo)) { note in
+            guard let id = note.object as? String, feed.items.contains(where: { $0.id == id }),
+                  currentID != id else { return }
+            currentID = id
+            scrollID = id
+        }
         .onReceive(bridge.$signReady) { ok in if ok { refillIfStuck(reason: "sign") } }
         .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in refillIfStuck(reason: "timer") }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
