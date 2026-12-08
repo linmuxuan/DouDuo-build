@@ -1504,6 +1504,10 @@ final class DYPreloader {
     private var last: (items: [DYAweme], index: Int, localOnly: Bool)?
     /// 分帧预热的批次号。滑走/清理后旧批次必须作废，否则会把已经不在窗口里的条目又建回来。
     private var prepGeneration = 0
+    /// 连续预热失败（双重重试都挂）时临时缩小窗口：网络已经被几条同时预热拖垮时，
+    /// 再硬顶 5 条只会让正在播的这条也超时。60 秒内 2 次失败 → 2 分钟内只预热 2 条。
+    private var failureTimes: [Date] = []
+    private var penaltyUntil: Date?
     #if DEBUG
     var disabled = ProcessInfo.processInfo.environment["WUWEI_DEBUG_DOUYIN_NOPRELOAD"] == "1"
     #else
@@ -1517,7 +1521,8 @@ final class DYPreloader {
         if let last, last.index == index, last.items.count == items.count,
            last.localOnly == localOnly, last.items[index].id == items[index].id { return }
         let th = ProcessInfo.processInfo.thermalState
-        let ahead = th == .critical ? 1 : (th == .serious ? min(2, Self.ahead) : Self.ahead)
+        var ahead = th == .critical ? 1 : (th == .serious ? min(2, Self.ahead) : Self.ahead)
+        if let until = penaltyUntil, until > Date() { ahead = min(ahead, 2) }
         let lo = index + 1, hi = min(items.count - 1, index + ahead)
         let window = lo <= hi ? Array(items[lo...hi]) : []
         let ids = Set(window.map(\.id))
@@ -1685,11 +1690,12 @@ final class DYPreloader {
         p.isMuted = true
         p.automaticallyWaitsToMinimizeStalling = true
         players[a.id] = p
-        obs[a.id] = item.observe(\.status, options: [.new]) { [weak p] it, _ in
+        obs[a.id] = item.observe(\.status, options: [.new]) { [weak self, weak p] it, _ in
             if it.status == .failed {
                 DYLiveModel.log("DDPRELOADFAIL2 \(a.id.suffix(6)) err=\((it.error as NSError?).map { "\($0.domain)/\($0.code)" } ?? "-")")
                 // 两次都不行就别拦着用户了，放行给页面自己处理
                 DYReadiness.mark(a.id)
+                DispatchQueue.main.async { self?.noteFailure() }
                 return
             }
             guard it.status == .readyToPlay else { return }
@@ -1697,6 +1703,16 @@ final class DYPreloader {
             DispatchQueue.main.async { p?.preroll(atRate: 1) { _ in } }
         }
         DYLiveModel.log("DDPRELOADRETRY \(a.id.suffix(6)) wasLocal=\(wasLocal) → 在线")
+    }
+
+    /// 预热连续失败：把窗口缩到 2 条，避免几条一起超时把正在播的这条也拖下水。
+    private func noteFailure() {
+        let now = Date()
+        failureTimes = failureTimes.filter { now.timeIntervalSince($0) < 60 } + [now]
+        guard failureTimes.count >= 2 else { return }
+        failureTimes.removeAll()
+        penaltyUntil = now.addingTimeInterval(120)
+        DYLiveModel.log("DDPRELOADPENALTY 2 次预热失败，120 秒内只预热 2 条")
     }
 
     private func release(_ id: String, _ p: AVPlayer) {
