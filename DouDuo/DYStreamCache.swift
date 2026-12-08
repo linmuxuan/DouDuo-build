@@ -868,7 +868,10 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
                     let shapeNow = e.shape, inWindow = e.windows.contains(where: { $0.contains(cursor) })
                     e.lock.unlock()
                     // 只在「播放器停着等数据」（starving：位置 1.5 秒没动）时开，正常播放时照样按前瞻限速，不白下流量
-                    if parks >= 2, starving, cursor > horizon + DYStreamPlan.jumpSlack,
+                    // 当前条已经停住等数据时不再干等 2 秒：直接开跳读窗口把这一下接上。
+                    // 非当前条（预热）才等两次，避免白白多下 8 秒。
+                    if (parks >= 1 || DYStreamStore.shared.isCurrent(e.id)), starving,
+                       cursor > horizon + DYStreamPlan.jumpSlack,
                        let shape = shapeNow, !inWindow {
                         e.lock.lock(); e.windows = Array((e.windows + [DYStreamPlan.jumpWindow(from: cursor, shape: shape)]).suffix(4)); e.lock.unlock()
                         DYLiveModel.log("DDSTREAMJUMP \(e.id.suffix(6)) 挂起太久开跳读窗口 at=\(cursor / 1024)KB horizon=\(horizon / 1024)KB pos=\(String(format: "%.1f", DYStreamStore.shared.position(e.id) ?? -1))")
