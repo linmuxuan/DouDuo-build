@@ -1171,6 +1171,8 @@ final class DYLiveModel: ObservableObject {
         Self.log("DDLIVE_ENTER room=\(currentID ?? "-") reused=true")
     }
     func leaveRoom() {
+        // 退出直播间就把方向锁收回竖屏：横屏是直播间的局部状态，不能跟到推荐页。
+        DYLiveOrientation.shared.exit()
         guard visit.followed, let saved = savedFeed else {
             entered = false; clean = false
             Self.log("DDLIVE_LEAVE room=\(currentID ?? "-") reused=true")
