@@ -97,19 +97,24 @@ final class DYLiveDanmakuUIView: UIView {
         let w = bounds.width
         guard w > 40 else { return }
 
+        let text = attributed(e)
         let label = DYPaddedLabel()
         label.numberOfLines = 1
-        label.lineBreakMode = .byTruncatingTail
-        label.attributedText = attributed(e)
+        // 绝不省略号：宽度按整段文字量出来，长的就让它整条飞过去。
+        label.lineBreakMode = .byClipping
+        label.attributedText = text
         // 纯文字滚动：不画底色、不画圆角、不裁切（裁切会把文字阴影切掉）。
         // 亮画面上的可读性交给 NSShadow，见 attributed(_:)。
         label.backgroundColor = .clear
         label.layer.cornerRadius = 0
         label.layer.masksToBounds = false
-        label.sizeToFit()
 
-        let lw = label.bounds.width
-        let lh = label.bounds.height
+        // sizeToFit() 在刚 init、bounds 还是 0 时会被 lineBreakMode 压出省略号，
+        // 改成直接用 NSAttributedString 的无上限排版结果定宽，长评论不再变「……」。
+        let unbounded = CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        let measured = text.boundingRect(with: unbounded, options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+        let lw = ceil(measured.width) + label.insets.left + label.insets.right
+        let lh = ceil(measured.height) + label.insets.top + label.insets.bottom
         let rowH = lh + 8
         // 上三分之一区域可能只放得下 3~4 条，按实际高度裁轨道，避免溢出画面
         let usable = max(1, Int((bounds.height - 6) / max(rowH, 1)))
@@ -123,13 +128,15 @@ final class DYLiveDanmakuUIView: UIView {
             if i == 0 || w0 < wait { lane = i; wait = w0 }
         }
         let begin = now + wait
-        if lane < laneFreeAt.count { laneFreeAt[lane] = begin + CFTimeInterval((lw + 22) / speed) }
+        // 特别长的评论按整条飞，速度不低于「12 秒走完全程」，否则要在屏幕上挂半分钟。
+        let actualSpeed = max(speed, (w + lw) / 12)
+        if lane < laneFreeAt.count { laneFreeAt[lane] = begin + CFTimeInterval((lw + 22) / actualSpeed) }
 
         label.frame = CGRect(x: w, y: 6 + CGFloat(lane) * rowH, width: lw, height: lh)
         addSubview(label)
         flying.append(label)
 
-        let travel = CFTimeInterval((w + lw) / speed)
+        let travel = CFTimeInterval((w + lw) / actualSpeed)
         let anim = CABasicAnimation(keyPath: "position.x")
         anim.fromValue = w + lw / 2          // 右边缘外，整条在画面外
         anim.toValue = -lw / 2 - 4           // 左边缘外，整条完全离屏
