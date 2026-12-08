@@ -1568,9 +1568,10 @@ final class DYPreloader {
         // 边下边播：预热的条经 ddstream 只取开头几秒（DYStreamPlan.horizon），划到才继续往后下
         let asset = local.map { AVURLAsset(url: $0) } ?? DYStream.asset(for: a, remote: url)
         let item = AVPlayerItem(asset: asset)
-        // 紧挨着的下一条要「已经加载好」：不限制前向缓冲（0 = 交给系统，能把拿到的都先拿到）；
-        // 再后面的留 15 秒够起播，省流量（边下边播时实际下多少由 ddstream 的允许范围决定）
-        item.preferredForwardBufferDuration = index + 1 < items.count && a.id == items[index + 1].id ? 0 : 15
+        // 紧挨着的下一条留 12 秒：够起播，又不会让播放器一路要到前瞻之外
+        // （0 = 交给系统时，它会拼命往后要，被 ddstream 拦下就 park，划过去反而更慢）。
+        // 再后面的留 8 秒，省流量（实际下多少仍由 ddstream 的允许范围决定）。
+        item.preferredForwardBufferDuration = index + 1 < items.count && a.id == items[index + 1].id ? 12 : 8
         let p = AVPlayer(playerItem: item)
         p.isMuted = true
         p.automaticallyWaitsToMinimizeStalling = true
@@ -2009,6 +2010,9 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     private var overlayOpen: Bool { hashtagFilterPresented || (showSearch && (!searchIsSplit || searchSession?.presentsVideo == true)) || showMine || messagesCovering || authorTarget != nil }
     @AppStorage(DDChromeMode.key) private var chromeModeRaw = DDChromeMode.classic.rawValue
     private var chromeMode: DDChromeMode { DDChromeMode(rawValue: chromeModeRaw) ?? .classic }
+    /// 关注流列表与当前条留在屏幕上：切回关注页直接复用，不再每次重建、重新拉第一页。
+    @StateObject private var followList = DYPagedModelHolder()
+    @State private var followCurrentID: String?
     /// 半折叠/合屏：顶栏要整体左移躲开前摄挖孔，间距也收紧（默认模式用）
     @State private var topNudge: CGFloat = 0
     /// 默认模式顶栏的垂直位置：
@@ -2530,7 +2534,9 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                              onLogin: { showAppLogin = true },
                              onToast: { showToast($0) }, onComments: { item in
                                  followCommentItem = item; showComments = true
-                             })
+                             },
+                             retainedList: followList,
+                             preservedSelection: $followCurrentID)
             } else {
                 recommendArea
             }
