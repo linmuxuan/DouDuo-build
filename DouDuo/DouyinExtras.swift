@@ -3490,6 +3490,14 @@ struct DYFollowFeed: View {
                 await DYVideoCache.shared.markWatched(current.id)
                 await DYVideoCache.shared.focus(current: current, ahead: ahead)
             }
+            // 当前条没有可播地址（接口偶尔只给封面）：补拉详情换上新地址，否则这条永远转圈。
+            if current.play == nil, current.images.isEmpty {
+                Task {
+                    guard let fresh = try? await bridge.awemeDetail(current.id), fresh.play != nil,
+                          let j = m.items.firstIndex(where: { $0.id == current.id }) else { return }
+                    m.items[j] = fresh
+                }
+            }
             // 跟推荐流同一阈值：后面不足 6 条就补，快划时不会等到只剩 4 条才拉。
             if i >= m.items.count - 6 { Task { await m.loadMore() } }
         }
