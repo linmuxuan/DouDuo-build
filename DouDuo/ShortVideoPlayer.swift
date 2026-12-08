@@ -1321,6 +1321,12 @@ struct PlayerPage: View {
         if let h = headEndSeconds, h > 0 {
             item.forwardPlaybackEndTime = CMTime(seconds: h, preferredTimescale: 600)
         }
+        // 默认 0 = 让系统尽量往后缓存：播放器会一路要到几十秒之后，被 ddstream 的前瞻
+        // 拦下、park 2 秒再开跳读窗口，表现就是播着播着卡两秒（日志 DDSTREAMPARK）。
+        // 明确给一个小于前瞻的缓冲目标，请求就不会跑到允许范围之外。
+        if DYStream.enabled {
+            item.preferredForwardBufferDuration = DYNetPath.shared.cellular ? 15 : 25
+        }
         return item
     }
 
