@@ -1126,6 +1126,11 @@ struct PlayerPage: View {
 
     private func beginSeekGesture() {
         guard duration > 0 else { return }
+        // 能看见、能拖，就把这一条切成当前条；否则 seek 被 canControlPlayback 拦掉，
+        // 只剩预览小图在动，松手后画面不动（真机日志：DDSEEKNET ... 未起播 tcs=0）。
+        if !canControlPlayback {
+            NotificationCenter.default.post(name: .dyRequestActivateVideo, object: id)
+        }
         if let v = vlc { current = v.current }
         else if let aSec = seamAudio.currentMediaTime { current = aSec }
         else if let p = player { current = p.currentTime().seconds } else { return }
@@ -2452,8 +2457,9 @@ struct PlayerPage: View {
     }
 
     private func seekTo(_ pos: Double) {
-        guard canControlPlayback else { return }
-        DYLiveModel.log("DDSEEK id=\(id.suffix(4)) to=\(String(format: "%.1f", pos))/\(String(format: "%.1f", duration)) playing=\(isPlaying) seam=\(seamAudio.isEngaged) autoNext=\(onEnded != nil)")
+        // 不再用 canControlPlayback 拦：用户已经拖了进度条，至少要把画面跳到落点。
+        // 出声/播放仍由 isPlaying + 音频地板决定，不会让非当前页偷偷响。
+        DYLiveModel.log("DDSEEK id=\(id.suffix(4)) to=\(String(format: "%.1f", pos))/\(String(format: "%.1f", duration)) playing=\(isPlaying) ctl=\(canControlPlayback) seam=\(seamAudio.isEngaged) autoNext=\(onEnded != nil)")
         dmClock.seek(pos, playing: isPlaying, rate: Double(playRate))
         if let v = vlc {
             v.seekTo(pos); current = pos
