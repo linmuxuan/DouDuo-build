@@ -3461,6 +3461,8 @@ struct DYFollowFeed: View {
             onShowRecommendations?()
         })
         .task {
+            // 进关注页先收掉可能残留的沉浸/清屏状态，保证顶部页签和右侧按钮都在。
+            DYImmersiveState.shared.on = false
             #if DEBUG
             // Exercise the real following player without requiring an account.
             if ProcessInfo.processInfo.environment["DOUDUO_COMMENT_ENTRY"] == "follow",
@@ -3478,6 +3480,14 @@ struct DYFollowFeed: View {
             if new == nil, let old, m.items.contains(where: { $0.id == old }) { currentID.wrappedValue = old; return }
             guard let i = m.items.firstIndex(where: { $0.id == new }) else { return }
             preloader.update(m.items, current: i)
+            // 跟推荐流一样更新本地缓存的聚焦：后面几条按设置整条/开头预下，
+            // 关注流以前漏了这一步，划到下一条只能现下，所以比推荐流卡。
+            let current = m.items[i]
+            let ahead = Array(m.items.dropFirst(i + 1))
+            Task {
+                await DYVideoCache.shared.markWatched(current.id)
+                await DYVideoCache.shared.focus(current: current, ahead: ahead)
+            }
             // 跟推荐流同一阈值：后面不足 6 条就补，快划时不会等到只剩 4 条才拉。
             if i >= m.items.count - 6 { Task { await m.loadMore() } }
         }
