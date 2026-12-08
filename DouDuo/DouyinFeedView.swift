@@ -2043,7 +2043,10 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     }
 
     private var chrome: some View {
-        let railMode = chromeMode.usesRail
+        // 关注页强制用常规控件：简洁/极简的全局 rail 在关注页只画出模块入口，
+        // 视频按钮靠 preference 上报经常丢失（截图里只剩一颗心），顶部页签也被一起藏掉。
+        // 关注页改回每页自己的按钮列 + 顶部页签，刷新入口才点得到。
+        let railMode = chromeMode.usesRail && tab != .follow
         return ZStack(alignment: .top) {
             layoutRoot
                 .ignoresSafeArea(edges: [.top, .horizontal])
