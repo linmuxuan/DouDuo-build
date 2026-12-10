@@ -953,7 +953,7 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
                 defer { e.lock.lock(); e.inflight.removeAll { $0 == fetch }; e.lock.unlock() }
                 var fed = cursor
                 do {
-                    try await download(e, fetch, priority: servingPriority) { data in
+                    try await download(e, fetch, sink: { data in
                         // 只喂播放器要的那部分（下载块的尾巴可能超出这次请求）
                         let room = end - fed
                         guard room > 0 else { return }
@@ -962,7 +962,7 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
                         if fed == cursor { DYStreamStore.shared.noteFirstByte(e.id, src: "net") }
                         fed += Int64(piece.count)
                         DYStreamStore.shared.noteFed(e, upTo: fed)
-                    }
+                    }, priority: servingPriority)
                 } catch where DYChunkStream.isRevive(error) && revives < 3 {
                     // 回前台作废了冻住的连接：从已经喂到的位置接着来，新连接马上重拉
                     revives += 1
