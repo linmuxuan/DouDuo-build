@@ -31,6 +31,7 @@ final class DouDuoAppDelegate: NSObject, UIApplicationDelegate {
                      didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         // 不让 VLC（推荐直播卡）在前台关掉音频会话，否则下一条短视频开播后会被系统停住
         DDAudioSessionGuard.install()
+        DDGPUProbe.startIfAsked()
         #if DEBUG
         enum DYVideoCacheProbe {
             static func anyLocal() -> URL? {
@@ -163,6 +164,8 @@ struct DouDuoApp: App {
 
     init() {
         DispatchQueue.main.async { DYDebugSeed.applyIfPresent() }
+        // 关于页「去关注」：在抖多自己的作者页里打开，不跳抖音官方 App
+        ODDouyinAccount.openInApp = { DYClipboardLinkWatcher.shared.openUser(sec: $0) }
         // 信息里的图片/封面都走网页：默认的 URLCache 又小又是内存为主，进聊天每次都要重新下载。
         // 放大到 512MB 磁盘（跨启动复用），能省掉大部分重复请求。
         URLCache.shared = URLCache(memoryCapacity: 64 << 20,
@@ -215,7 +218,11 @@ struct DouDuoApp: App {
                     DouyinFeedScreen()
                 }
                 #else
-                DouyinFeedScreen()
+                if let target = LocalVideoLaunch.target {
+                    LocalVideoPlaybackView(url: target.url, fillWidth: target.fill)
+                } else {
+                    DouyinFeedScreen()
+                }
                 #endif
             }
             .onAppear { DDAppearance.applyToWindows(appearance) }
@@ -235,6 +242,11 @@ struct DouDuoApp: App {
                 try? await Task.sleep(for: .seconds(8))
                 await FCFeedbackStore.shared.refresh()
             }
+            // 冷启动补做续火花：SwiftUI 的 scenePhase 初值就是 .active 时不会触发 onChange，
+            // 只挂 onChange 等于没有「启动补发」——2.2.0 真机就是不发的这个现象。bootstrap 内部只跑一次。
+            .task {
+                await DYStreakKeeper.shared.bootstrap()
+            }
         }
         // 退到后台 / 锁屏：短视频按「后台播放」停声。直播走同一条恢复，是否出声看「后台直播声音」。
         // 回到前台会先经过 inactive。这里如果当成后台，会把刚刚恢复的直播立刻停掉。
@@ -243,6 +255,8 @@ struct DouDuoApp: App {
             LocalVideoLaunch.log("DDSCENE phase=\(String(describing: phase))")
             #endif
             if phase == .active {
+                // 本地网络权限弹窗把路径监视器停在无网络，授权回来必须重建，否则推荐会锁在空的离线页。
+                DYOfflineDownloads.shared.recheck()
                 // 信息页（fullScreenCover）切后台回来，系统会把状态栏（时间/信号）判成隐藏，
                 // 而所有页面都要求显示（真机日志 prefersStatusBarHidden=false）。回前台后让各层重新上报一次。
                 // 真机对照：不刷新时切回 2/2 次时间消失，刷新后 0/2。
@@ -253,7 +267,7 @@ struct DouDuoApp: App {
                 DYStreakKeeper.shared.scheduleNextRun()
                 Task { @MainActor in
                     try? await Task.sleep(for: .seconds(3))
-                    await DYStreakKeeper.shared.tick()
+                    await DYStreakKeeper.shared.tick(reason: "foreground")
                 }
             } else if phase == .background {
                 // 后台定时器会被冻结，取消掉，回前台再排，避免醒来时一次补跑多次。
@@ -307,9 +321,10 @@ struct DYOfflineAutomaticDownload: ViewModifier {
 /// 给 DOUDUO_ACTTEST 用的、独立于界面的桥接实例
 @MainActor
 let actTestBridge = DouyinBridge()
+#endif
 
 /// 用法：启动环境变量 DOUDUO_LOCALVIDEO=<Documents 里的文件名或绝对路径> [DOUDUO_LOCALFIT=0]
-/// 直接把本地视频丢进播放页，用来核对「自动铺满宽度」的裁切效果。
+/// 直接把本地视频丢进播放页。Release 也认，用来在同一条片子上比较渲染开销；没设变量时不进这里。
 enum LocalVideoLaunch {
     static func log(_ s: String) {
         let u = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("ddlog.txt")
@@ -347,7 +362,6 @@ struct LocalVideoPlaybackView: View {
         }
     }
 }
-#endif
 
 #if DEBUG
 /// 接口探针：DOUDUO_APITEST=1，用界面里那个挂在窗口上的签名页跑

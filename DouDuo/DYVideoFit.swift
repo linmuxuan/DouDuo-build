@@ -88,6 +88,18 @@ enum DYVideoFit {
         return CGSize(width: container.height * aspect, height: container.height)
     }
 
+    /// 完整画面（Fit）时上下留边：画面上沿的留边占总留边的比例。0.5 是正中，小于 0.5 偏上。
+    static let fitTopGapRatio: CGFloat = 0.38
+
+    /// 竖屏直板机上，Fit 画面（横屏视频、关掉铺满的竖视频）不放正中而是偏上，视觉重心和抖音一致。
+    /// 返回需要额外加的 y 偏移（向上为负）；铺满、横屏窗口、Duo 的合屏/半折窗格不偏移。
+    static func fitVerticalBias(viewport: CGSize, fitted: CGSize, isDuo: Bool) -> CGFloat {
+        guard !isDuo, viewport.height > viewport.width, fitted.width > 0, fitted.height > 0 else { return 0 }
+        let slack = viewport.height - fitted.height
+        guard slack > 2 else { return 0 }
+        return slack * (fitTopGapRatio - 0.5)
+    }
+
     /// Keep the pager and player at their original size while moving the rendered image.
     static func commentPlacement(viewport: CGRect, fitted: CGSize, target: CGRect?) -> (scale: CGFloat, offset: CGSize) {
         guard let target, fitted.width > 0, fitted.height > 0 else { return (1, .zero) }

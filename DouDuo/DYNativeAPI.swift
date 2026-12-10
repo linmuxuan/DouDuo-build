@@ -26,10 +26,13 @@ enum DYNative {
         return true
     }
 
-    /// 原生发私信：默认关。
+    /// 原生发私信：默认开。
     /// （之后所有请求回 "unexepcted session length"）。缺网页 IM 的身份令牌/票据签名，查清前不许开。
     static let imSendKey = "douduo_native_im_send_v1"
-    static var imSendEnabled: Bool { UserDefaults.standard.bool(forKey: imSendKey) }
+    static var imSendEnabled: Bool {
+        if let v = UserDefaults.standard.object(forKey: imSendKey) as? Bool { return v }
+        return true
+    }
 
     /// 发请求与签名必须是同一个 UA，而且要和「登录时」的网页一致（Mac Safari）：
     /// 登录票据绑定在那个设备环境上，换成别的 UA 发写请求，服务端会当成异常设备作废登录。

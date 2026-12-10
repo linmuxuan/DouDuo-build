@@ -2446,6 +2446,7 @@ struct DYLiveFeed: View {
                                    keyboardOverlap: model.currentID == room.id ? keyboardOverlap : 0,
                                    input: AnyView(commentInput), onWeb: onWeb,
                                    videoPane: video, interactionPane: interaction,
+                                   screenTop: screenInsets.top,
                                    ambientAxis: model.currentID == room.id ? ambientAxis : nil,
                                    splitRole: splitRole, splitAction: splitAction,
                                    isolationID: "\(bridge.followSession):\(room.id)",
@@ -2688,6 +2689,8 @@ private struct DYLiveRoomPage: View {
     let onWeb: (URL) -> Void
     var videoPane: CGRect
     var interactionPane: CGRect
+    /// 外层传入的顶部安全区。直播页 ignoresSafeArea(.top)，GeometryReader 量不到灵动岛高度时用它兜底。
+    var screenTop: CGFloat = 0
     var ambientAxis: DYLiveAmbientAxis?
     /// 「更多」里的分屏/整屏入口。只有折叠屏处在可分屏姿态时才可点。
     var splitRole: DYLiveLayoutToggleRole = .hidden
@@ -2753,7 +2756,8 @@ private struct DYLiveRoomPage: View {
             let isLandscape = orientation.landscape || geo.size.width > geo.size.height
             let chromeDimmed = chromeHidden && isLandscape && model.entered && !model.clean
             let topInset = DYLiveLayoutToggle.returnTopInset(paneMinY: interaction.minY, compact: hSize == .compact,
-                                                             statusHidden: model.entered)
+                                                             statusHidden: model.entered,
+                                                             safeTop: max(geo.safeAreaInsets.top, screenTop))
             ZStack(alignment: .topLeading) {
                 ZStack {
                 if DYLivePlaybackGate.mask(isCurrent: isCurrent, ready: model.ready, failed: model.playbackError != nil) == .coverPrevious {
@@ -3297,10 +3301,11 @@ enum DYLiveLayoutToggle {
     static let composerHeight: CGFloat = 44
     static let composerMaxWidth: CGFloat = 420
 
-    /// statusHidden：进直播间后时间 / 信号已隐藏，头部贴到顶上（外屏右上的摄像头由右边距让开）
-    static func returnTopInset(paneMinY: CGFloat, compact: Bool, statusHidden: Bool = false) -> CGFloat {
+    /// statusHidden：进直播间后时间 / 信号已隐藏，头部贴到顶上，但不能压进灵动岛 / 刘海的安全区
+    /// （外屏右上的摄像头由右边距让开）。safeTop 为 0 时仍保留 16pt 的下限。
+    static func returnTopInset(paneMinY: CGFloat, compact: Bool, statusHidden: Bool = false, safeTop: CGFloat = 0) -> CGFloat {
         if paneMinY > 24 { return 12 }
-        if statusHidden { return 16 }
+        if statusHidden { return max(16, safeTop + 6) }
         return compact ? 64 : 70
     }
 

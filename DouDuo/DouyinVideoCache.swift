@@ -60,7 +60,7 @@ actor DYVideoCache {
     /// 不超过这个时长的算短视频：整条几秒内下完，优先下；更长的排在后面，不堵下一条
     static let blockingDuration: Double = 90
     /// 给下一、下下条准备完整缓存。
-    static let headPrefetch = 2
+    static let headPrefetch = 30
     static let assumeBitsPerSecond: Double = 2_500_000
     static let maxBytes = 2 * 1024 * 1024 * 1024
 
@@ -181,9 +181,9 @@ actor DYVideoCache {
         // 省流量（whole=0）时一条都不整条下；关掉省流量就按设置条数整条下（长视频也下，仍受 30 分钟 / 400MB 上限）
         let plan = (whole == 0 ? [] : Self.plan(current: target, ahead: follow))
             .filter { !(DYStream.enabled && current != nil && $0 == target.id) }
-        // 边下边播时：先把后面两条的开头下好，再整条预下（整条下载会把下一条的开头挤掉，见 fillHead）
+        // 边下边播时：先把后面最多 30 条的开头下好（低优先级、串行），再整条预下（整条下载会把下一条的开头挤掉，见 fillHead）
         let heads = DYStream.enabled
-            ? Array(rest.prefix(2)).filter { $0.images.isEmpty && $0.play != nil && Self.localURL($0.id) == nil }
+            ? Array(rest.prefix(Self.headPrefetch)).filter { $0.images.isEmpty && $0.play != nil && Self.localURL($0.id) == nil }
             : []
         job = Task { [weak self] in
             await previous?.value

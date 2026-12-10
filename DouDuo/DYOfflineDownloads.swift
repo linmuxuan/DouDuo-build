@@ -43,6 +43,8 @@ final class DYOfflineDownloads: ObservableObject {
     @Published private(set) var banner: Result?
     @Published private(set) var isOffline = false
     @Published private(set) var isOnWiFi = false
+    /// 回到前台重建监视器后 +1。本地网络权限弹窗会让旧监视器停在无网络、授权后也不再回调。
+    @Published private(set) var reachabilityTick = 0
     @Published private(set) var storageRevision = 0
     @Published private(set) var removing = false
 
@@ -55,7 +57,7 @@ final class DYOfflineDownloads: ObservableObject {
     private var automaticTask = false
     private var lastAutomaticAttempt: (target: Int, startedAt: ContinuousClock.Instant)?
     private var manuallyCleared = false
-    private let monitor = NWPathMonitor()
+    private var monitor: NWPathMonitor?
 
     private init() {
         #if DEBUG
@@ -72,7 +74,23 @@ final class DYOfflineDownloads: ObservableObject {
             return
         }
         #endif
-        monitor.pathUpdateHandler = { [weak self] path in
+        startMonitor()
+    }
+
+    /// 取消并新建路径监视器。本地网络权限弹窗期间旧监视器会停在 unsatisfied，点允许后不再回调，只能重建才看得到当前路径。
+    func recheck() {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["DOUDUO_TEST_OFFLINE"] == "1" { return }
+        #endif
+        startMonitor()
+        reachabilityTick += 1
+        DYLiveModel.log("DDOFFLINE recheck tick=\(reachabilityTick) offline=\(isOffline)")
+    }
+
+    private func startMonitor() {
+        monitor?.cancel()
+        let next = NWPathMonitor()
+        next.pathUpdateHandler = { [weak self] path in
             let offline = path.status == .unsatisfied
             let onWiFi = path.status == .satisfied && path.usesInterfaceType(.wifi)
             Task { @MainActor [weak self] in
@@ -82,7 +100,8 @@ final class DYOfflineDownloads: ObservableObject {
                 if !onWiFi, self.automaticTask { self.cancel() }
             }
         }
-        monitor.start(queue: DispatchQueue(label: "douduo.offline-connectivity"))
+        next.start(queue: DispatchQueue(label: "douduo.offline-connectivity"))
+        monitor = next
     }
 
     func refreshRetention() async {

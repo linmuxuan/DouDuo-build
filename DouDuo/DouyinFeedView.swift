@@ -338,7 +338,18 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         if let uid = author.uid, !uid.isEmpty { authorFollowStates[uid] = followed }
     }
     let web: WKWebView
-    private var readyWaiters: [CheckedContinuation<Void, Never>] = []
+    private final class ReadyWait {
+        let resume: () -> Void
+        var done = false
+        init(_ cont: CheckedContinuation<Void, Never>) { resume = { cont.resume() } }
+        func finish() {
+            guard !done else { return }
+            done = true
+            resume()
+        }
+    }
+    private var readyWaiters: [ReadyWait] = []
+    private var pageFailCount = 0
 
     private let startURL: URL
     private var liveContext: DouyinBridge?
@@ -395,6 +406,7 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         followSessionCache.invalidate()
         followSession = followSessionCache.generation
         ready = false
+        pageFailCount = 0
         markSignPending()
         web.load(URLRequest(url: startURL))
         liveContext?.reload()
@@ -417,8 +429,8 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             guard let self else { return }
             self.ready = true
-            self.readyWaiters.forEach { $0.resume() }
-            self.readyWaiters.removeAll()
+            self.pageFailCount = 0
+            self.releaseReadyWaiters()
             // 签名 SDK 完全挂好（XHR + fetch 都被接管）后再把整页 DOM 清空：隐藏页面不再持续渲染
             // （真机上 WebContent 曾占约 43% 一个核，手机发烫）。
             // 以前固定 1.2 秒就清：SDK 的 fetch 挂钩还没装上就被清掉，之后评论 POST 一律 200 空回执（发不出去）。
@@ -438,6 +450,15 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
                 if hooked { await self.finishSigning(gen: gen) }
                 self.web.evaluateJavaScript(Self.quietPageJS) { r, _ in
                     DYLiveModel.log("DDQUIET \(r.map { String(describing: $0) } ?? "nil") hooked=\(hooked) \(state) \(self.startURL.host ?? "")")
+                }
+                if DDPerfExperiment.on("SIGNFREEZE") {
+                    self.web.evaluateJavaScript(DYChatWebSession.freezeJS) { r, _ in
+                        DYLiveModel.log("DDPERF signer freeze \(r.map { String(describing: $0) } ?? "nil")")
+                    }
+                }
+                if DDPerfExperiment.on("SIGNTINY") {
+                    self.web.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+                    DYLiveModel.log("DDPERF signer tiny")
                 }
             }
         }
@@ -584,9 +605,53 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         decisionHandler(["http", "https", "about", "blob", "data"].contains(s) ? .allow : .cancel)
     }
 
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        notePageLoadFailed(error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        notePageLoadFailed(error)
+    }
+
+    /// 首屏在权限弹窗期间失败时不要把 `waitReady` 挂死。取消（自己 reload 引起的 -999）忽略。
+    private func notePageLoadFailed(_ error: Error) {
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
+        DYLiveModel.log("DDPAGE fail code=\(ns.code) host=\(startURL.host ?? "")")
+        guard !ready else { return }
+        pageFailCount += 1
+        if pageFailCount >= 3 { releaseReadyWaiters() }
+    }
+
+    /// 签名页还没就绪就再载一次。授权回到前台后调用，避免第一次加载失败后一直等不到 ready。
+    func reloadIfStalled() {
+        guard !ready else { return }
+        pageFailCount = 0
+        ready = false
+        markSignPending()
+        web.load(URLRequest(url: startURL))
+        DYLiveModel.log("DDPAGE reload stalled host=\(startURL.host ?? "")")
+    }
+
+    private func releaseReadyWaiters() {
+        let waiting = readyWaiters
+        readyWaiters.removeAll()
+        waiting.forEach { $0.finish() }
+    }
+
     private func waitReady() async {
         if ready { return }
-        await withCheckedContinuation { readyWaiters.append($0) }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            let wait = ReadyWait(cont)
+            readyWaiters.append(wait)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(12))
+                guard let self, !wait.done else { return }
+                self.readyWaiters.removeAll { $0 === wait }
+                wait.finish()
+                DYLiveModel.log("DDPAGE wait-timeout host=\(self.startURL.host ?? "")")
+            }
+        }
     }
 
     /// 在抖音页面里发请求（页面 SDK 自动签名），JS 端把大 JSON 裁成精简结构再回传
@@ -1471,7 +1536,7 @@ private struct DouyinBridgeHost: UIViewRepresentable {
         v.alpha = 0.01
         v.clipsToBounds = true
         bridge.web.frame = CGRect(x: 0, y: 0, width: 1200, height: 800)
-        v.addSubview(bridge.web)
+        if !DDPerfExperiment.off("SIGNWEB") { v.addSubview(bridge.web) }
         return v
     }
     func updateUIView(_ uiView: UIView, context: Context) {}
@@ -1528,6 +1593,12 @@ final class DYPreloader {
         let ids = Set(window.map(\.id))
         self.window = Dictionary(window.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         last = (items, index, localOnly)
+        // 下一条/下下条标成高优先级下载：它们可以抢预热，但不能抢当前条。
+        if index + 1 < items.count {
+            DYStreamStore.shared.setNext(Array(items[(index + 1)...].prefix(2).map(\.id)))
+        } else {
+            DYStreamStore.shared.setNext([])
+        }
         // 离开窗口的：释放没被领走的；已领走的只要离当前 ≥2 条就不再记账（页面已经销毁）
         for (id, p) in players where !ids.contains(id) { release(id, p) }
         let near = Set(items[max(0, index - 1)...min(items.count - 1, index + 1)].map(\.id))
@@ -1743,6 +1814,8 @@ final class DYFeedModel: ObservableObject {
     var recoveringOnlineEpoch: Int?
     var offlineEpoch = 0
     var pathIsOffline = false
+    /// 空推荐重试进行中，避免前台恢复和路径回调叠在一起再锁回离线
+    var recoveringEmpty = false
     @Published var liked: Set<String> = []
     @Published var collected: Set<String> = []
     @Published var toast: String?
@@ -1938,6 +2011,8 @@ private struct DYFeedHostFrameKey: PreferenceKey {
 }
 
 extension EnvironmentValues {
+    /// 评论区点头像/昵称：打开该用户的原生作者主页（由所在的 feed 页注入）
+    @Entry var dyOpenCommentAuthor: ((DYAweme.Author) -> Void)? = nil
     @Entry var duoSystemBars = false
     @Entry var dyClassicBottomBar: CGFloat = 0
     @Entry var dyOfflineVideoPlayback: DYOfflinePlaybackContext? = nil
@@ -2345,6 +2420,9 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         .onReceive(DYOfflineDownloads.shared.$isOffline.removeDuplicates()) { offline in
             Task { await updateOfflineFeed(offline) }
         }
+        .onReceive(DYOfflineDownloads.shared.$reachabilityTick) { _ in
+            Task { await recoverStuckEmptyFeed() }
+        }
         .onReceive(DYOfflineDownloads.shared.$storageRevision) { _ in
             Task { await refreshOfflineQueueIfNeeded() }
         }
@@ -2367,6 +2445,8 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
 
     var body: some View {
         loadedFeed
+        .dyTwoFingerSwipe(enabled: twoFingerEnabled) { handleTwoFinger($0) }
+        .dyGestureGuide(eligible: twoFingerEnabled && authorTarget == nil, channels: DYTab.allCases.map(\.title))
         .modifier(DYSearchPresentation(bridge: bridge, session: $searchSession, isSplit: $searchIsSplit,
                                       onOpen: { showComments = false }))
         .environment(\.dyOpenLiveRoom, { room in
@@ -2374,6 +2454,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             enterFeedLive(room)
         })
         .onChange(of: showComments) { _, shown in if shown { searchSession = nil } }
+        .environment(\.dyOpenCommentAuthor, { a in showComments = false; authorTarget = a })
         .environment(\.dyOpenSettings, { showSettings = true })
         .sheet(isPresented: $showSettings, onDismiss: {
             DDPlayback.shared.endSettingsCover(settingsCoverID)
@@ -2518,6 +2599,34 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
 
     /// 点页签只切页，不再顺手刷新（点顶部会误触成「刷新视频」）。
     /// 要换一批推荐走「更多 → 刷新推荐」。
+    // MARK: 双指滑动（上：作者主页；下：收起主页 / 沉浸；左右：切分类）
+
+    /// 搜索 / 设置 / 消息 / 我的 / 登录 / 网页 / 进了直播间 盖在首页上时不接双指
+    private var twoFingerEnabled: Bool {
+        !showSearch && !showSettings && !showMine && !showMessages && !showAppLogin && web == nil
+            && !hashtagFilterPresented && !(tab == .live && live.entered)
+    }
+
+    private func handleTwoFinger(_ dir: DYTwoFingerSwipe.Direction) {
+        let act = DYTwoFingerSwipe.action(dir, authorOpen: authorTarget != nil, current: tab, order: DYTab.allCases)
+        DYLiveModel.log("DDTWO dir=\(dir) tab=\(tab) act=\(act) screen=upstream")
+        switch act {
+        case .openAuthor:
+            guard tab != .live, let a = (tab == .recommend ? current?.author : DYTwoFingerCurrentVideo.author) else { return }
+            showComments = false
+            authorTarget = a
+        case .closeAuthor:
+            authorTarget = nil
+        case .toggleImmersive:
+            guard tab != .live else { return }
+            withAnimation(.easeOut(duration: 0.2)) { DYImmersiveState.shared.on.toggle() }
+        case .switchTab(let t):
+            showComments = false
+            tapChannel(t, switchTab: selectTab)
+        case .none: break
+        }
+    }
+
     private func selectTab(_ target: DYTab) {
         DYLiveModel.log("DDTAB select target=\(target) from=\(tab) screen=upstream")
         guard tab != target else { return }
@@ -2977,7 +3086,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                         Text(e).font(.footnote).multilineTextAlignment(.center)
                             .foregroundStyle(Color.secondary)
                         HStack {
-                            Button("重试") { Task { await feed.loadMore(bridge); currentID = feed.items.first?.id } }
+                            Button("重试") { Task { await retryEmptyRecommendations() } }
                                 .buttonStyle(.borderedProminent)
                             Button("打开网页版") { web = DYWebTarget(url: DouyinWeb.home) }
                                 .buttonStyle(.bordered)
@@ -3316,6 +3425,8 @@ struct DYVideoPage: View {
             }
         }
         .modifier(DYForwardFeedbackPresentation(bottomInset: insets.bottom, isCurrent: isCurrent))
+        .onAppear { if isCurrent { DYTwoFingerCurrentVideo.author = item.author } }
+        .onChange(of: isCurrent) { _, on in if on { DYTwoFingerCurrentVideo.author = item.author } }
     }
 }
 
@@ -3520,6 +3631,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
 
     var body: some View {
         systemTabs
+        .dyTwoFingerSwipe(enabled: twoFingerEnabled) { handleTwoFinger($0) }
+        .dyGestureGuide(eligible: twoFingerEnabled && authorTarget == nil, channels: DYClassicChannelDrag.order.map(\.title))
         .modifier(DYSearchPresentation(bridge: bridge, session: $searchSession, isSplit: $searchIsSplit,
                                       onOpen: { showComments = false }))
         .environment(\.dyOpenLiveRoom, { room in
@@ -3708,6 +3821,9 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         .onReceive(DYOfflineDownloads.shared.$isOffline.removeDuplicates()) { offline in
             Task { await updateOfflineFeed(offline) }
         }
+        .onReceive(DYOfflineDownloads.shared.$reachabilityTick) { _ in
+            Task { await recoverStuckEmptyFeed() }
+        }
         .onReceive(DYOfflineDownloads.shared.$storageRevision) { _ in
             Task { await refreshOfflineQueueIfNeeded() }
         }
@@ -3718,6 +3834,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             preloader.clear()
             DDPlayback.shared.endSettingsCover(settingsCoverID)
         }
+        .environment(\.dyOpenCommentAuthor, { a in showComments = false; authorTarget = a })
         .environment(\.dyOpenSettings, { showSettings = true })
         .sheet(isPresented: $showSettings, onDismiss: {
             DDPlayback.shared.endSettingsCover(settingsCoverID)
@@ -3936,6 +4053,33 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     private func tapChannel(_ target: DYTab) {
         guard !channelSettling else { return }
         tapChannel(target, switchTab: selectTab)
+    }
+
+    // MARK: 双指滑动（上：作者主页；下：收起主页 / 沉浸；左右：切分类，顺序同经典频道条）
+
+    /// 只在「首页」标签；搜索 / 设置 / 消息 / 登录 / 网页 / 直播间 / 作者作品全屏 盖着时不接
+    private var twoFingerEnabled: Bool {
+        mainTab == .home && !showSearch && !showSettings && !showMessages && !showAppLogin && web == nil
+            && !hashtagFilterPresented && !liveRoomOpen && !authorWorkOpen
+    }
+
+    private func handleTwoFinger(_ dir: DYTwoFingerSwipe.Direction) {
+        let act = DYTwoFingerSwipe.action(dir, authorOpen: authorTarget != nil, current: tab, order: DYClassicChannelDrag.order)
+        DYLiveModel.log("DDTWO dir=\(dir) tab=\(tab) act=\(act) screen=classic")
+        switch act {
+        case .openAuthor:
+            guard tab != .live, let a = (tab == .recommend ? current?.author : (visibleVideo?.author ?? DYTwoFingerCurrentVideo.author)) else { return }
+            showComments = false
+            authorTarget = a
+        case .closeAuthor:
+            withAnimation(.snappy) { authorTarget = nil }
+        case .toggleImmersive:
+            guard tab != .live else { return }
+            withAnimation(.easeOut(duration: 0.2)) { cleanScreen.toggle() }
+        case .switchTab(let t):
+            selectTab(t)
+        case .none: break
+        }
     }
 
     private func selectTab(_ target: DYTab) {
@@ -4238,7 +4382,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                         Text(e).font(.footnote).multilineTextAlignment(.center)
                             .foregroundStyle(Color.secondary)
                         HStack {
-                            Button("重试") { Task { await feed.loadMore(bridge); currentID = feed.items.first?.id } }
+                            Button("重试") { Task { await retryEmptyRecommendations() } }
                                 .buttonStyle(.borderedProminent)
                             Button("打开网页版") { web = DYWebTarget(url: DouyinWeb.home) }
                                 .buttonStyle(.bordered)
@@ -5365,6 +5509,7 @@ struct DYCommentPanel: View {
     @State private var relatedWords: [String] = []
     @State private var relatedQuery: DYRelatedQuery?
     @Environment(\.dyOpenSearch) private var openSearch
+    @Environment(\.dyOpenCommentAuthor) private var openCommentAuthor
     @State private var listAtTop = true
     @State private var bottomSafeArea = DYDuoMetrics.windowBottomInset
     /// 评论区位置记忆：当前屏幕最上面那条一级评论（关掉再开时滚回这里）
@@ -6244,14 +6389,30 @@ struct DYCommentPanel: View {
         return nil
     }
 
+    /// 头像 / 昵称可点进作者主页。没有 sec_uid（匿名、已注销）或是本地待发送的评论时原样显示，点击仍落到整行的回复。
+    @ViewBuilder
+    private func authorLink<Label: View>(_ c: DYComment, @ViewBuilder label: () -> Label) -> some View {
+        if let open = openCommentAuthor, let sec = c.sec, !sec.isEmpty, !DYPendingSend.isLocal(c.id) {
+            Button {
+                open(DYAweme.Author(name: c.name, avatar: c.avatar, secUid: sec, uid: c.uid))
+            } label: { label() }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("douyin.comment.author")
+        } else {
+            label()
+        }
+    }
+
     private func rowBody(_ c: DYComment) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            CachedAsyncImage(url: c.avatar.flatMap(URL.init(string:))) { img in img.resizable().scaledToFill() }
-                placeholder: { Color.primary.opacity(0.08) }
-                .frame(width: 32, height: 32).clipShape(Circle())
+            authorLink(c) {
+                CachedAsyncImage(url: c.avatar.flatMap(URL.init(string:))) { img in img.resizable().scaledToFill() }
+                    placeholder: { Color.primary.opacity(0.08) }
+                    .frame(width: 32, height: 32).clipShape(Circle())
+            }
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 4) {
-                    Text(c.name).font(.caption.weight(.semibold)).lineLimit(1)
+                    authorLink(c) { Text(c.name).font(.caption.weight(.semibold)).lineLimit(1) }
                     if let to = replyTargetName(c) {
                         Image(systemName: "arrowtriangle.right.fill").font(.system(size: 7))
                         Text(to).font(.caption.weight(.semibold)).lineLimit(1)

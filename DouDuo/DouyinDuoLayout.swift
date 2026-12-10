@@ -936,9 +936,14 @@ struct DYClosedPortraitAlignment: ViewModifier {
     let viewport: CGSize
     let videoAspect: Double
     let fills: Bool
+    /// Fit 画面是否偏上摆放。评论把视频移到上方时由评论的位移接管，这里不再叠加。
+    var raisesFit: Bool = true
     func body(content: Content) -> some View {
+        let fitted = DYVideoFit.contentSize(container: viewport, videoAspect: videoAspect, fillWidth: fills)
         content.offset(x: DYDuoMetrics.closedPortraitVideoOffset(viewport: viewport, videoAspect: videoAspect,
-                       fills: fills, isDuo: DYDuoMetrics.isDuoHardware, isClosed: hingeClosed))
+                                                                 fills: fills, isDuo: DYDuoMetrics.isDuoHardware, isClosed: hingeClosed),
+                       y: raisesFit ? DYVideoFit.fitVerticalBias(viewport: viewport, fitted: fitted,
+                                                                 isDuo: DYDuoMetrics.isDuoHardware) : 0)
     }
 }
 

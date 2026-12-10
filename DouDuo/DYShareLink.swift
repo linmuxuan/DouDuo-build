@@ -12,26 +12,46 @@ extension DYShareLink {
         return "\(head)\(item.webURL.absoluteString) 复制此链接，打开抖音搜索，直接观看视频！"
     }
 
-    /// 短链跟随跳转拿最终地址（只读 Location，不加载页面）
-    static func resolve(_ url: URL) async -> String? {
+    /// 短链跟随跳转拿最终地址（只读 Location，不加载页面），认出作品或主页
+    static func resolve(_ url: URL) async -> Target? {
         var request = URLRequest(url: url, timeoutInterval: 10)
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
                          forHTTPHeaderField: "User-Agent")
         guard let (_, response) = try? await URLSession.shared.data(for: request),
               let final = response.url else { return nil }
-        return videoID(in: final)
+        return landing(final)
     }
 }
 
-/// 回到前台时看一眼剪贴板：是没处理过的抖音视频链接就交给推荐页打开。
+/// 回到前台时看一眼剪贴板：是没处理过的抖音视频 / 主页链接就交给推荐页打开。
 /// 先用 detectPatterns 判断有没有链接（不读内容、不弹系统「允许粘贴」提示），有链接才真正读。
 @MainActor
 final class DYClipboardLinkWatcher: ObservableObject {
     static let shared = DYClipboardLinkWatcher()
     /// 推荐页监听：要打开的作品 ID
     @Published var pendingVideoID: String?
+    /// 要打开的主页 sec_uid
+    @Published var pendingUserSec: String?
     private var lastChangeCount = -1
     private var handledText: String?
+
+    /// App 内直接打开某人主页（关于页「去关注」用）
+    func openUser(sec: String) { pendingUserSec = sec }
+
+    /// App 内点到的抖音链接（更新说明里的视频 / 主页）：认得出就在抖多里打开，返回 true
+    func openLink(_ url: URL) -> Bool {
+        guard let target = DYShareLink.target(for: url) else { return false }
+        switch target {
+        case .short(let u):
+            Task {
+                guard let landed = await DYShareLink.resolve(u) else { return }
+                open(landed, short: true)
+            }
+        default:
+            open(target, short: false)
+        }
+        return true
+    }
 
     func check() {
         #if DEBUG
@@ -62,17 +82,28 @@ final class DYClipboardLinkWatcher: ObservableObject {
         guard text != handledText, let target = DYShareLink.target(in: text) else { return }
         handledText = text
         switch target {
-        case .video(let id):
-            DYLiveModel.log("DDSHARELINK open id=\(id)")
-            pendingVideoID = id
         case .short(let url):
             Task {
-                guard let id = await DYShareLink.resolve(url) else {
+                guard let landed = await DYShareLink.resolve(url) else {
                     DYLiveModel.log("DDSHARELINK short unresolved"); return
                 }
-                DYLiveModel.log("DDSHARELINK open id=\(id) (short)")
-                pendingVideoID = id
+                open(landed, short: true)
             }
+        default:
+            open(target, short: false)
+        }
+    }
+
+    private func open(_ target: DYShareLink.Target, short: Bool) {
+        switch target {
+        case .video(let id):
+            DYLiveModel.log("DDSHARELINK open id=\(id)\(short ? " (short)" : "")")
+            pendingVideoID = id
+        case .user(let sec):
+            DYLiveModel.log("DDSHARELINK open user len=\(sec.count)\(short ? " (short)" : "")")
+            pendingUserSec = sec
+        case .short:
+            break
         }
     }
 }
@@ -101,6 +132,27 @@ struct DYSharedLinkOpener: ViewModifier {
                 watcher.pendingVideoID = nil
                 Task { await open(id) }
             }
+            .onChange(of: watcher.pendingUserSec) { _, sec in
+                guard let sec else { return }
+                watcher.pendingUserSec = nil
+                openUser(sec)
+            }
+    }
+
+    /// 主页链接：原生作者主页（带关注），右上角「网页版」照常可用
+    private func openUser(_ sec: String) {
+        let author = DYAweme.Author(name: "", avatar: nil, secUid: sec)
+        present { close in
+            NavigationStack {
+                DYAuthorScreen(bridge: bridge, author: author, onWeb: { url in
+                    close()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        present { _ in DouyinWebScreen(start: url) }
+                    }
+                }, onClose: close)
+            }
+        }
+        DYLiveModel.log("DDSHARELINK presented user")
     }
 
     private func open(_ id: String) async {

@@ -862,12 +862,26 @@ final class DYNativeIM {
                 DYLiveModel.log("DDNATIVEIM delivery held status=\(m.status) server=\(m.serverID > 0)")
                 continue
             }
-            let peer = c.peerUID
-            if peer > 0, !m.visible(to: peer) {
+            // 群聊没有单个 peer：服务端 status=0 就表示进了群消息流，所有群成员可见。
+            if c.type == 2 {
+                DYLiveModel.log("DDNATIVEIM delivery group server=\(m.serverID) status=0")
+                return .delivered
+            }
+            // 对方 uid 解析不出来时不许兜底报成功（2.2.0 的 `if peer > 0` 就是这样放过假成功的）：
+            // 宁可判「未确认」交给退避重试，也不在本地先标成功。
+            let peer = c.peerUID > 0 ? c.peerUID : peer(of: c.id)
+            guard peer > 0 else {
+                sawHeld = true
+                DYLiveModel.log("DDNATIVEIM delivery unconfirmed no-peer conv=\(c.id.suffix(6)) server=\(m.serverID > 0)")
+                continue
+            }
+            if !m.visible(to: peer) {
                 sawHeld = true
                 DYLiveModel.log("DDNATIVEIM delivery held invisible-to-peer visible=\(m.ext["s:visible"] ?? "-") invisible=\(m.ext["s:invisible"] ?? "-")")
                 continue
             }
+            // 留证据：真机导出的诊断里能直接看到回读到的 s:visible 名单
+            DYLiveModel.log("DDNATIVEIM delivery delivered server=\(m.serverID) peer=\(peer) visible=\(m.ext["s:visible"] ?? "-") status=0")
             return .delivered
         }
         return sawHeld ? .held : .missing

@@ -1139,7 +1139,7 @@ final class DYChatWebSession {
             DYLiveModel.log("DDDM quiet parked=\(parked) \(r.map { String(describing: $0) } ?? "nil")")
         }
     }
-    private static let freezeJS = #"""
+    static let freezeJS = #"""
     (() => { try {
       if (!window.__ddRAF) {
         window.__ddRAF = window.requestAnimationFrame.bind(window);

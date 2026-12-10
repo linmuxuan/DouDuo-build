@@ -65,6 +65,7 @@ final class DYDanmakuEngineView: UIView {
     private var sizes: [String: CGSize] = [:]
     private var lastShown: [String: Double] = [:]   // 去重：同文本 10s 内不重复
     private var link: CADisplayLink?
+    private static var loggedOff = false
     private var clock = DYDanmakuClock()
     private var fontSize: CGFloat = CGFloat(DYDanmakuStyle.defaultFontSize)
     private var textOpacity: CGFloat = CGFloat(DYDanmakuStyle.defaultOpacity)
@@ -106,6 +107,21 @@ final class DYDanmakuEngineView: UIView {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         clip.frame = CGRect(x: 0, y: regionTop, width: bounds.width, height: regionHeight)
         CATransaction.commit()
+        if DDPerfExperiment.off("DANMAKU") {
+            // 只停显示链路不够：update 仍会 render，屏上的字还会换。对照开关要清掉已画的层。
+            if link != nil || !flying.isEmpty {
+                stop()
+                CATransaction.begin(); CATransaction.setDisableActions(true)
+                for f in flying { f.layer.removeFromSuperlayer(); pool.append(f.layer) }
+                CATransaction.commit()
+                flying.removeAll()
+            }
+            if !Self.loggedOff {
+                Self.loggedOff = true
+                DYLiveModel.log("DDPERF danmaku off")
+            }
+            return
+        }
         merge(items)
         if jumped { restart(at: clock.now(Date())) }
         if clock.playing && hasWork { start() } else { stop() }

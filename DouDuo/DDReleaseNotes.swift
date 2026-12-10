@@ -130,6 +130,13 @@ struct DDReleaseNotesSheet: View {
                 }
             }
         }
+        // 说明里的抖音链接（演示视频、主页）在抖多里直接打开，不跳官方抖音
+        .environment(\.openURL, OpenURLAction { url in
+            guard DYShareLink.target(for: url) != nil else { return .systemAction }
+            dismiss()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { _ = DYClipboardLinkWatcher.shared.openLink(url) }
+            return .handled
+        })
         .task {
             if text != nil { return }
             if let s = await DDReleaseNotes.fetch(version: version) { text = s } else { failed = true }

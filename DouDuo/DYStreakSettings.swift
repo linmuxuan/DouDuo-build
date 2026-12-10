@@ -1,6 +1,7 @@
 import SwiftUI
 
 /// 「更多 → 设置 → 私信 → 自动续火花」
+/// 界面只留三样：一个开关、一个目标会话、「立即续一次」。判断和重试全在 `DYStreakKeeper` 里。
 struct DYStreakSettingsScreen: View {
     @StateObject private var keeper = DYStreakKeeper.shared
     @State private var busy = false
@@ -9,41 +10,30 @@ struct DYStreakSettingsScreen: View {
         List {
             Section {
                 DDSettingRow(icon: "flame.fill", tint: DDSettingTint.orange, title: "每日自动续火花",
-                             subtitle: "勾选的会话每天一次，默认零点刚过发") {
+                             subtitle: "对准的会话每天一条，启动和回前台补做") {
                     Toggle("每日自动续火花", isOn: Binding(get: { keeper.enabled },
                                                        set: { keeper.setEnabled($0) }))
                         .labelsHidden().tint(Color(uiColor: .systemGreen))
                         .accessibilityIdentifier("settings.streak.enabled")
                 }
-                DDSettingRow(icon: "clock.fill", tint: DDSettingTint.gray, title: "每天几点之后") {
-                    Picker("每天几点之后", selection: $keeper.hour) {
-                        ForEach(0..<24, id: \.self) { Text("\($0) 点").tag($0) }
-                    }
-                    .labelsHidden()
-                    .accessibilityIdentifier("settings.streak.hour")
-                }
-                DDSettingRow(icon: "text.bubble.fill", tint: DDSettingTint.blue, title: "发什么") {
-                    TextField("打个卡", text: $keeper.text)
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 160)
-                        .accessibilityIdentifier("settings.streak.text")
-                }
+                TextField("要发的内容", text: $keeper.text)
+                    .textFieldStyle(.plain)
+                    .accessibilityIdentifier("settings.streak.text")
             } header: { Text("自动续火花") } footer: {
-                Text("只对上面勾选的会话生效，每天一次，默认零点刚过发送；零点没开 App 就改为启动后补发。"
-                     + "火花要当天双方都发过消息才算续上，已经聊过的不会重复发，失败也不重试。"
-                     + "自动发消息属于平台不鼓励的行为，频率过高可能触发验证或限制私信，请自己把握。")
+                Text("选中的多个会话都生效。成功以「服务端回执 + 对方可见」为准，没确认就不算成功；"
+                     + "失败按 30 秒 / 2 分钟 / 10 分钟退避重试。自动发消息属于平台不鼓励的行为，请自己把握频率。")
             }
 
             Section {
                 NavigationLink {
                     DYStreakTargetsScreen()
                 } label: {
-                    DDSettingRow(icon: "person.2.fill", tint: DDSettingTint.green, title: "要续的会话",
-                                 subtitle: keeper.targets.isEmpty ? "还没有选" : "已选 \(keeper.targets.count) 个") {
+                    DDSettingRow(icon: "person.fill", tint: DDSettingTint.green, title: "目标会话",
+                                 subtitle: "已选 \(keeper.targets.count) 个") {
                         EmptyView()
                     }
                 }
-                .accessibilityIdentifier("settings.streak.targets")
+                .accessibilityIdentifier("settings.streak.target")
             } header: { Text("目标") }
 
             Section {
@@ -72,90 +62,66 @@ struct DYStreakSettingsScreen: View {
     }
 }
 
-/// 勾选要自动续火花的会话。列表来自私信缓存（原生同步或网页读取落盘的那一份），
-/// 带火花标记的排在最上面。只有这里勾选的会话才会每天自动发消息。
+/// 选多个要续火花的会话。列表直接读私信接口（不用先打开「信息」页），读不到再退本地缓存。
 struct DYStreakTargetsScreen: View {
     @StateObject private var keeper = DYStreakKeeper.shared
-    @StateObject private var cache = DYMessageCache.shared
+    @State private var loading = false
     @State private var query = ""
 
-    /// 只做单聊：火花的语义是两个人之间连续聊天天数，群聊没有这一说。
-    private var rows: [DYConversationRow] {
-        let all = cache.snapshot.conversations.filter { $0.kind == 1 }
-        let filtered = query.isEmpty ? all
-            : all.filter { $0.name.localizedCaseInsensitiveContains(query) }
-        // 有火花标记的优先（说明这个会话确实在续火花），其余保持原有时间倒序
-        return filtered.filter { $0.streak != nil } + filtered.filter { $0.streak == nil }
-    }
-
-    private var withStreak: [DYConversationRow] {
-        cache.snapshot.conversations.filter { $0.kind == 1 && $0.streak != nil }
+    private var rows: [DYStreakTarget] {
+        let all = keeper.choices
+        let filtered = query.isEmpty ? all : all.filter { $0.name.localizedCaseInsensitiveContains(query) }
+        // 已选中的排最前，便于确认
+        return filtered.filter { keeper.isSelected($0.id) } + filtered.filter { !keeper.isSelected($0.id) }
     }
 
     var body: some View {
         List {
-            if !withStreak.isEmpty {
-                Section {
-                    Button {
-                        for row in withStreak {
-                            let id = Self.rawID(row)
-                            if !keeper.isTarget(id) { keeper.toggleTarget(id, name: row.name) }
-                        }
-                    } label: {
-                        Text("把 \(withStreak.count) 个带火花的会话全部加入")
-                    }
-                    .accessibilityIdentifier("settings.streak.addAll")
-                } footer: {
-                    Text("火花标记来自网页版私信，是「当前确实在续」最可靠的依据；手动加入的会话不会因为标记消失而被移除。")
-                }
-            }
-
             Section {
                 if rows.isEmpty {
-                    Text(cache.snapshot.conversations.isEmpty
-                         ? "还没有会话缓存，先去「信息」页打开一次私信"
-                         : "没有匹配的会话")
-                        .font(.footnote).foregroundStyle(.secondary)
+                    Button {
+                        reload()
+                    } label: {
+                        HStack {
+                            Text(loading ? "正在读取会话…" : "重新读取会话列表")
+                            Spacer()
+                            if loading { ProgressView() }
+                        }
+                    }
+                    .disabled(loading)
                 }
                 ForEach(rows) { row in
-                    let id = Self.rawID(row)
                     Button {
-                        keeper.toggleTarget(id, name: row.name)
+                        keeper.select(row)
                     } label: {
                         HStack(spacing: 12) {
-                            CachedAsyncImage(url: row.avatar.flatMap(URL.init(string:))) { $0.resizable().scaledToFill() }
-                                placeholder: { Color.secondary.opacity(0.2) }
-                                .frame(width: 36, height: 36).clipShape(Circle())
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(row.name).font(.body).lineLimit(1)
-                                    if let streak = row.streak { DYStreakBadge(streak: streak) }
-                                }
-                                if !row.preview.isEmpty {
-                                    Text(row.preview).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                }
-                            }
+                            Text(row.name).font(.body).lineLimit(1)
                             Spacer(minLength: 8)
-                            Image(systemName: keeper.isTarget(id) ? "checkmark.circle.fill" : "circle")
+                            Image(systemName: keeper.isSelected(row.id) ? "checkmark.circle.fill" : "circle")
                                 .font(.title3)
-                                .foregroundStyle(keeper.isTarget(id) ? Color(uiColor: .systemGreen) : Color.secondary.opacity(0.4))
+                                .foregroundStyle(keeper.isSelected(row.id) ? Color(uiColor: .systemGreen) : Color.secondary.opacity(0.4))
                         }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityIdentifier("settings.streak.row.\(id.suffix(6))")
+                    .accessibilityIdentifier("settings.streak.row.\(row.id.suffix(6))")
                 }
-            } header: {
-                Text("会话")
+            } footer: {
+                Text("多选：点同一个取消，点别的加入。支持单聊和群聊；对方还没回过消息的陌生人单聊不发。")
             }
         }
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索会话")
-        .navigationTitle("要续的会话")
+        .navigationTitle("目标会话")
         .navigationBarTitleDisplayMode(.inline)
+        .task { reload() }
     }
 
-    /// 缓存里的行 id 带 `conversation:` 前缀，imapi 的会话 id 不带
-    private static func rawID(_ row: DYConversationRow) -> String {
-        row.id.hasPrefix("conversation:") ? String(row.id.dropFirst("conversation:".count)) : row.id
+    private func reload() {
+        guard !loading else { return }
+        loading = true
+        Task {
+            await keeper.loadChoices()
+            loading = false
+        }
     }
 }

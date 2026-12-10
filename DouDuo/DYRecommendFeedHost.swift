@@ -238,6 +238,11 @@ extension DYRecommendFeedHost {
         feed.pathIsOffline = offline
         if !offline {
             guard feed.offlinePlayback, pathChanged || refresh else { return }
+            if feed.items.isEmpty {
+                // 没有可播的离线视频：监视器报回在线时直接拉推荐，不要走「保留当前离线条」那条空恢复。
+                await retryEmptyRecommendations(recheckPath: false)
+                return
+            }
             await resumeOnlineRecommendations()
             if feed.offlinePlayback { scheduleOnlineRecovery() }
             return
@@ -462,6 +467,36 @@ extension DYRecommendFeedHost {
     func refreshNoticeUnread() async {
         guard let groups = try? await bridge.noticeCounts() else { return }
         noticeUnread = DYMessageCache.shared.maskedBadge(groups)
+    }
+
+    /// 空推荐页的「重试」，以及授权回到前台后的自动恢复。
+    /// `loadMore` 在 `offlinePlayback` 时直接返回，所以先退出离线锁再拉。路径监视器可能仍报无网络（权限弹窗后不再回调），这里不拿它当闸门。
+    func retryEmptyRecommendations(recheckPath: Bool = true) async {
+        guard feed.items.isEmpty, !feed.loading, !feed.recoveringEmpty else { return }
+        feed.recoveringEmpty = true
+        defer { feed.recoveringEmpty = false }
+        if recheckPath { DYOfflineDownloads.shared.recheck() }
+        bridge.reloadIfStalled()
+        if feed.offlinePlayback {
+            feed.onlineRecoveryTask?.cancel()
+            feed.onlineRecoveryTask = nil
+            feed.offlinePlayback = false
+            feed.offlineEpoch += 1
+            feed.pathIsOffline = false
+            DYLiveModel.log("DDOFFLINE retry escape")
+        }
+        feed.error = nil
+        await feed.loadMore(bridge)
+        if currentID == nil { currentID = feed.items.first?.id }
+        if !feed.items.isEmpty { focusCurrent() }
+        DYLiveModel.log("DDOFFLINE retry result n=\(feed.items.count)")
+    }
+
+    /// 回到前台、监视器重建后：空列表还停在离线锁或错误页就再拉一次。正常加载中（没有错误、没进离线）不打扰。
+    func recoverStuckEmptyFeed() async {
+        guard initialized, feed.items.isEmpty, !feed.loading, !feed.recoveringEmpty else { return }
+        guard feed.offlinePlayback || feed.error != nil else { return }
+        await retryEmptyRecommendations(recheckPath: false)
     }
 
     func reloadRecommendationsAfterLogin() {
