@@ -182,8 +182,11 @@ final class DYStreakKeeper: ObservableObject {
 
     /// 能发消息的凭证：原生票据（App 自己绑定密钥的账号）或有网页登录会话（sessionid）。
     /// 网页登录没有原生票据，但 sendViaPage 会现取身份令牌，不该被挡在门外。
-    private var hasSendCredential: Bool {
-        DYNativeTicket.hasTicket || !(DYCookieJar.shared.value("sessionid") ?? "").isEmpty
+    private func hasSendCredential() async -> Bool {
+        if DYNativeTicket.hasTicket { return true }
+        // 网页登录的 sessionid 在 WKWebView 的共享 cookie 里，不在 DYCookieJar（那是原生请求的 jar）。
+        // 以前查错地方，明明登录了也判「需要先登录」。
+        return await DYLoginState.hasSession()
     }
 
     /// 启动 / 回前台 / 零点 / 退避到点 都走这里。
@@ -225,7 +228,7 @@ final class DYStreakKeeper: ObservableObject {
         // sendViaPage（隐藏签名页现取 identity token，日志 DDNATIVEIM identity via=page）。
         // 以前这里硬卡 DYNativeTicket.hasTicket，网页登录用户永远「网页票据未就绪」，一条也发不出去。
         // 只要求有登录会话；票据由发送时现取，取不到再按失败退避。
-        guard hasSendCredential else {
+        guard await hasSendCredential() else {
             lastResult = "需要先登录"
             DYLiveModel.log("DDSTREAK reason=skip-no-session why=\(reason)")
             return
@@ -252,7 +255,7 @@ final class DYStreakKeeper: ObservableObject {
         guard DYNative.imSendEnabled else { lastResult = "需要打开原生私信"; return }
         guard DYNative.enabled else { lastResult = "需要打开原生私信"; return }
         guard DYNativeIM.shared.selfUID > 0 else { lastResult = "需要先登录"; return }
-        guard hasSendCredential else { lastResult = "需要先登录"; return }
+        guard await hasSendCredential() else { lastResult = "需要先登录"; return }
         rollover()
         retryAt = nil
         // 多选：逐个发送
