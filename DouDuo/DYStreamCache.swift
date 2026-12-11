@@ -278,8 +278,9 @@ final class DYStreamStore: @unchecked Sendable {
     private var entries: [String: DYStreamEntry] = [:]
     private var items: [String: DYAweme] = [:]
     private var currentID: String?
-    /// 紧挨着当前条的下一条/两条：下载优先级高于普通预热，但仍让当前条。
-    private var nextIDs: Set<String> = []
+    /// 播放顺序里的后续条（有序）：下一条 > 下下一条 > …，下载优先级按位置梯度递减，
+    /// 但都低于当前条。数组顺序 = 播放顺序，index 越小越靠前、优先级越高。
+    private var nextOrder: [String] = []
     private var playhead: [String: Double] = [:]
     private var buffered: [String: Double] = [:]
     /// 当前条播放位置最后一次推进的时间：一直不动 = 还没起播 / 卡住等数据
@@ -390,16 +391,22 @@ final class DYStreamStore: @unchecked Sendable {
     func isCurrent(_ id: String) -> Bool { lock.lock(); defer { lock.unlock() }; return currentID == id }
 
     func setNext(_ ids: [String]) {
-        lock.lock(); nextIDs = Set(ids); lock.unlock()
+        lock.lock(); nextOrder = ids; lock.unlock()
     }
 
-    func isNext(_ id: String) -> Bool { lock.lock(); defer { lock.unlock() }; return nextIDs.contains(id) }
+    func isNext(_ id: String) -> Bool { lock.lock(); defer { lock.unlock() }; return nextOrder.contains(id) }
 
-    /// 1 = 当前条（不排队、最高优先级），0.6 = 下一条，0.15 = 普通预热。
+    /// 下载优先级按播放顺序梯度排列：
+    /// 当前条 1.0（不排队、绝对优先）；下一条 0.9、下下条 0.8…按位置每档递减 0.1，
+    /// 最低不低于 0.2；窗口外更远的预热条 0.15。
+    /// 当前条不一定看完——看着当前条时下一条就该开始下，且永远比再下一条优先，这样滑到就能秒开。
     func priority(_ id: String) -> Float {
         lock.lock(); defer { lock.unlock() }
         if currentID == id { return 1 }
-        return nextIDs.contains(id) ? 0.6 : 0.15
+        if let idx = nextOrder.firstIndex(of: id) {
+            return max(0.2, 0.9 - Float(idx) * 0.1)
+        }
+        return 0.15
     }
 
     /// 起播慢诊断（DDWAIT）：这条的边下边播状态——本地有哪些段、哪些在下、允许下到哪、是不是在「饿」
@@ -556,19 +563,23 @@ actor DYStreamGate {
     static let shared = DYStreamGate()
     private let preloadLimit = 2
     private var active = 0
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    /// 等待者带优先级；放行时按优先级从高到低，保证下一条先于再下一条拿到连接。
+    private var waiters: [(priority: Float, cont: CheckedContinuation<Void, Never>)] = []
 
-    func acquirePreload() async {
+    func acquirePreload(priority: Float = 0.15) async {
         if active < preloadLimit { active += 1; return }
-        await withCheckedContinuation { waiters.append($0) }
+        await withCheckedContinuation { waiters.append((priority, $0)) }
         active += 1
     }
 
     func releasePreload() {
         active = max(0, active - 1)
         if active < preloadLimit, !waiters.isEmpty {
-            let next = waiters.removeFirst()
-            next.resume()
+            // 优先级高的先放行；同优先级保持先来后到（stable）。
+            var best = 0
+            for i in 1..<waiters.count where waiters[i].priority > waiters[best].priority { best = i }
+            let next = waiters.remove(at: best)
+            next.cont.resume()
         }
     }
 }
@@ -690,7 +701,9 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
                     try? await self.park(seconds: 2)
                     continue
                 }
-                do { try await self.download(e, fetch, sink: nil) } catch {
+                // 用真实梯度优先级：当前条全速，下一条/后续条按播放顺序递减。
+                // 以前没传 priority、默认 0.15，导致 serve 算出的梯度对后台补货完全无效。
+                do { try await self.download(e, fetch, sink: nil, priority: DYStreamStore.shared.priority(e.id)) } catch {
                     e.lock.lock(); e.inflight.removeAll { $0 == fetch }; e.lock.unlock()
                     if !DYChunkStream.isRevive(error) { try? await Task.sleep(for: .seconds(1)) }
                     continue
@@ -994,7 +1007,7 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
         if e.total != nil { e.lock.unlock(); return }
         let t: Task<Void, Error>
         if let running = e.infoTask { t = running } else {
-            t = Task { try await self.download(e, 0..<DYStreamPlan.probeBytes, sink: nil) }
+            t = Task { try await self.download(e, 0..<DYStreamPlan.probeBytes, sink: nil, priority: DYStreamStore.shared.priority(e.id)) }
             e.infoTask = t
         }
         e.lock.unlock()
@@ -1011,7 +1024,7 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
         // 被误当成预热条堵在闸门后——弱网下当前条补货进不来，缓冲见底就卡（日志 DDSTALL）。
         // 以「是不是当前条」判断才符合闸门本意：当前条永远全速，预热条才限流。
         let gated = !DYStreamStore.shared.isCurrent(e.id)
-        if gated { await DYStreamGate.shared.acquirePreload() }
+        if gated { await DYStreamGate.shared.acquirePreload(priority: priority) }
         defer { if gated { Task { await DYStreamGate.shared.releasePreload() } } }
         var lastError: Error = URLError(.badServerResponse)
         e.lock.lock()

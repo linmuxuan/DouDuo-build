@@ -1593,9 +1593,11 @@ final class DYPreloader {
         let ids = Set(window.map(\.id))
         self.window = Dictionary(window.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         last = (items, index, localOnly)
-        // 下一条/下下条标成高优先级下载：它们可以抢预热，但不能抢当前条。
+        // 后续条按播放顺序设梯度下载优先级：下一条 > 下下条 > …，
+        // 看着当前条时下一条就开始下（当前条不一定看完），越靠前越优先，但都让当前条。
+        // 覆盖整个预热窗口（ahead 最多 5），与真正建播放器的条数一致。
         if index + 1 < items.count {
-            DYStreamStore.shared.setNext(Array(items[(index + 1)...].prefix(2).map(\.id)))
+            DYStreamStore.shared.setNext(Array(items[(index + 1)...].prefix(ahead).map(\.id)))
         } else {
             DYStreamStore.shared.setNext([])
         }
