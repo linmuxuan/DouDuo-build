@@ -625,9 +625,10 @@ struct PlayerPage: View {
     private func restorePosition(_ seconds: Double, using player: AVPlayer) {
         let time = CMTime(seconds: seconds, preferredTimescale: 600)
         guard offlineContext?.inLibrary == true else {
-            // 重建接手（开关侧栏评论）要精确落点：默认容差会吸到前一个关键帧，关评论时往回跳好几秒
-            if handoffPosition != nil { player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) }
-            else { player.seek(to: time) }
+            // 精确落点：默认容差会吸到前面的关键帧，音频却从精确时间起播 →
+            // 弱网卡顿重建时视频落在关键帧、声音在目标点，音画错位（日志 DDDMCLOCK 偏到 4.5s）。
+            // 零容差让 AVPlayer 从落点重解视频帧，与原生音轨对齐。
+            player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
             return
         }
         pendingOfflineSeek = seconds
@@ -1949,6 +1950,9 @@ struct PlayerPage: View {
         if let localResume {
             restorePosition(localResume, using: p)
             DYStreamStore.shared.setPlayhead(id, localResume)
+            // 音画一起从精确落点重置：弹幕时钟清掉旧锚点进冷静期，
+            // 否则 rebuild 后头几帧 dmClock.sync 拿关键帧位置校准，弹幕与画面对不上
+            dmClock.seek(localResume, playing: true, rate: Double(playRate))
         }
         DYLiveModel.log("DDREBUILD \(id.suffix(6)) resume=\(localResume.map { String(format: "%.1f", $0) } ?? "nil") src=\(streamAsset != nil ? "stream" : (source == altURL ? "alt" : source.isFileURL ? "file" : "url"))")
         isPlaying = true

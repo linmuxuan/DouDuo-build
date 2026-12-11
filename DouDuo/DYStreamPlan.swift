@@ -28,6 +28,25 @@ enum DYStreamPlan {
     static let probeBytes: Int64 = 512 * 1024
     /// 单次网络请求最多取多少；太大取消不及时，太小握手多
     static let chunkBytes: Int64 = 1 * 1024 * 1024
+    /// 弱网自适应分块：实测下载速度（KB/s）越低，单块越小。
+    /// 长视频弱网日志：码率 433KB/s，单块 1MB 在 74KB/s 下要 13.7 秒，
+    /// 播放器只有十几秒缓冲，一块没下完就见底 → DDSTALL。缩小单块能把「断供窗口」从 13 秒压到 2~3 秒。
+    /// 下限 128KB：再小握手（TTFB 已实测 100~1100ms）占比过高，反而更慢。
+    static func chunkBytes(for speedKBps: Double?) -> Int64 {
+        guard let s = speedKBps, s > 0, s.isFinite else { return chunkBytes }
+        if s < 120 { return 128 * 1024 }
+        if s < 250 { return 256 * 1024 }
+        if s < 450 { return 512 * 1024 }
+        return chunkBytes
+    }
+    /// 弱网前瞻：实测速度低于视频码率时，下载永远追不上消耗，
+    /// 把前瞻窗口按缺口放大（最多 2 倍），趁信号好时多囤一点，别等见底才补。
+    static func lookaheadBoost(speedKBps: Double?, bitrateKBps: Double) -> Double {
+        guard let s = speedKBps, s > 0, s.isFinite, bitrateKBps > 0 else { return 1 }
+        let ratio = s / bitrateKBps
+        if ratio >= 1 { return 1 }
+        return min(2, 1 / max(ratio, 0.25))
+    }
     /// 请求起点比允许范围还远这么多，才算「跳着读」（拖进度条 / 读尾部 moov）
     static let jumpSlack: Int64 = 512 * 1024
     /// 一次网络请求至少攒够这么多才发（文件尾除外）：播放位置每 0.25 秒推进一点，
@@ -97,10 +116,13 @@ enum DYStreamPlan {
     }
 
     /// 播放位置驱动的上限：当前条 = 位置 + 前瞻；非当前条 = 开头 head 秒
-    static func horizon(shape: Shape, playhead: Double?, current: Bool, cellular: Bool) -> Int64 {
+    static func horizon(shape: Shape, playhead: Double?, current: Bool, cellular: Bool, speedKBps: Double? = nil) -> Int64 {
         let head = cellular ? headSecondsCellular : headSecondsWiFi
         let ahead = Self.lookahead(duration: shape.duration, cellular: cellular)
-        let seconds = current ? max(head, (playhead ?? 0) + ahead) : head
+        // 弱网实测速度低于码率时把前瞻放大（最多 2 倍）：下载永远追不上消耗，
+        // 缓冲就得囤得更远，否则一块没下完就见底（日志 74KB/s 对 433KB/s，1MB 要 13.7 秒 → DDSTALL）。
+        let boost = current ? Self.lookaheadBoost(speedKBps: speedKBps, bitrateKBps: shape.bytesPerSecond / 1024) : 1
+        let seconds = current ? max(head, (playhead ?? 0) + ahead * boost) : head
         let byTime = shape.offset(at: seconds)
         return min(shape.total, max(byTime, shape.mediaStart + max(minimumHeadBytes, minimumMediaBytes)))
     }

@@ -186,6 +186,9 @@ final class DYStreamEntry: @unchecked Sendable {
     var windows: [Range<Int64>] = []
     /// 本条已从网络拉了多少字节（这次运行）
     var fetched: Int64 = 0
+    /// 实测下载速度（KB/s，指数平滑）：驱动弱网自适应分块与前瞻。
+    /// 0 / nil 表示还没测到，用默认值。
+    var measuredKBps: Double = 0
     var lastUsed = Date()
     var adopted = false
     /// 当前条的后台补货是否在跑
@@ -415,10 +418,10 @@ final class DYStreamStore: @unchecked Sendable {
 
     /// 这条现在最多允许下到哪个字节
     func horizon(_ e: DYStreamEntry) -> Int64? {
-        e.lock.lock(); let shape = e.shape, fed = e.fedEnd; e.lock.unlock()
+        e.lock.lock(); let shape = e.shape, fed = e.fedEnd, speed = e.measuredKBps; e.lock.unlock()
         guard let shape else { return nil }
         let current = isCurrent(e.id), cellular = DYNetPath.shared.cellular
-        let base = DYStreamPlan.horizon(shape: shape, playhead: position(e.id), current: current, cellular: cellular)
+        let base = DYStreamPlan.horizon(shape: shape, playhead: position(e.id), current: current, cellular: cellular, speedKBps: speed)
         guard current else { return base }
         lock.lock(); let ahead = buffered[e.id]; lock.unlock()
         let out = DYStreamPlan.topUp(base: base, fedEnd: fed, buffered: ahead, shape: shape, cellular: cellular)
@@ -673,7 +676,9 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
                 let ahead = need - playOffset, window = max(horizon - playOffset, 1)
                 var fetch: Range<Int64>? = nil
                 if need < total, ahead < window / 2 || horizon - need >= DYStreamPlan.minFetchBytes {
-                    var end = min(total, max(horizon, need + DYStreamPlan.minFetchBytes), need + DYStreamPlan.chunkBytes)
+                    // 弱网自适应单块：实测慢就把 1MB 缩到 128~512KB，缩短「一块没下完就断供」的窗口。
+                    let chunk = DYStreamPlan.chunkBytes(for: e.measuredKBps)
+                    var end = min(total, max(horizon, need + DYStreamPlan.minFetchBytes), need + chunk)
                     if let next = DYStreamPlan.nextCachedStart(after: need, in: e.ranges) { end = min(end, next) }
                     if end > need { fetch = need..<end }
                 }
@@ -1001,8 +1006,11 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
 
     /// 拉一段网络数据：写进稀疏文件，同时按块喂给播放器（sink）
     private func download(_ e: DYStreamEntry, _ range: Range<Int64>, sink: ((Data) -> Void)?, priority: Float = 0.15) async throws {
-        // 非当前条先过闸：最多 2 路同时下，其余排队，保证当前条始终有连接可用。
-        let gated = priority < 0.5
+        // 只有「预热条」过闸：最多 2 路，保证当前条始终有连接可用。
+        // 以前用 priority < 0.5 判断，而当前条后台补货（pump）没传优先级、默认 0.15，
+        // 被误当成预热条堵在闸门后——弱网下当前条补货进不来，缓冲见底就卡（日志 DDSTALL）。
+        // 以「是不是当前条」判断才符合闸门本意：当前条永远全速，预热条才限流。
+        let gated = !DYStreamStore.shared.isCurrent(e.id)
         if gated { await DYStreamGate.shared.acquirePreload() }
         defer { if gated { Task { await DYStreamGate.shared.releasePreload() } } }
         var lastError: Error = URLError(.badServerResponse)
@@ -1036,10 +1044,18 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
                 let ttfb = Int(Date().timeIntervalSince(netT0) * 1000)
                 defer {
                     // 快进排查：每段网络请求的首字节耗时 / 总耗时 / 速度（只记当前条，划走的预热条不记）
+                    let ms = max(1, Int(Date().timeIntervalSince(netT0) * 1000))
+                    let kb = (range.upperBound - range.lowerBound) / 1024
+                    let speed = Double(kb) * 1000 / Double(ms)
+                    // 指数平滑记下实测速度（含失败前的连接），驱动弱网分块/前瞻自适应。
+                    // 只统计拿到响应体的成功请求：状态不对时 kb 也算进去会污染判断。
+                    if (resp as? HTTPURLResponse).map({ $0.statusCode == 206 || $0.statusCode == 200 }) == true {
+                        e.lock.lock()
+                        e.measuredKBps = e.measuredKBps <= 0 ? speed : e.measuredKBps * 0.6 + speed * 0.4
+                        e.lock.unlock()
+                    }
                     if DYStreamStore.shared.isCurrent(e.id) {
-                        let ms = max(1, Int(Date().timeIntervalSince(netT0) * 1000))
-                        let kb = (range.upperBound - range.lowerBound) / 1024
-                        DYLiveModel.log("DDSTREAMNET \(e.id.suffix(6)) \((resp as? HTTPURLResponse)?.statusCode ?? -1) at=\(range.lowerBound / 1024)KB len=\(kb)KB ttfb=\(ttfb)ms total=\(ms)ms \(kb * 1000 / Int64(ms))KB/s sink=\(sink != nil)")
+                        DYLiveModel.log("DDSTREAMNET \(e.id.suffix(6)) \((resp as? HTTPURLResponse)?.statusCode ?? -1) at=\(range.lowerBound / 1024)KB len=\(kb)KB ttfb=\(ttfb)ms total=\(ms)ms \(Int(speed))KB/s sink=\(sink != nil)")
                     }
                 }
                 guard let http = resp as? HTTPURLResponse, http.statusCode == 206 || http.statusCode == 200 else {
