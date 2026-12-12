@@ -2483,8 +2483,9 @@ struct PlayerPage: View {
         seekGen &+= 1
         let gen = seekGen
         if let p = player { seekInFlight = pos; watchSeekNeverLands(p, target: pos, gen: gen) }
-        let tol = CMTime(seconds: 0.5, preferredTimescale: 600)
-        player?.seek(to: CMTime(seconds: pos, preferredTimescale: 600), toleranceBefore: tol, toleranceAfter: tol) { [weak player] done in
+        // 零容差精确落点：0.5s 容差会让画面/音轨落到关键帧，而 dmClock 锚在精确目标，
+        // 弹幕与画面差最多半秒（日志 DDDMCLOCK seek 后偏 0.1~0.27s）。零容差与 rebuild 路径一致。
+        player?.seek(to: CMTime(seconds: pos, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak player] done in
             DispatchQueue.main.async {
                 if gen == seekGen { seekInFlight = nil }
                 guard done else { return }
@@ -2502,7 +2503,7 @@ struct PlayerPage: View {
                 watchSeekStuck(player, target: pos, gen: gen)
             }
         }
-        hdPlayer?.seek(to: CMTime(seconds: pos, preferredTimescale: 600), toleranceBefore: tol, toleranceAfter: tol)
+        hdPlayer?.seek(to: CMTime(seconds: pos, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         current = pos
     }
 

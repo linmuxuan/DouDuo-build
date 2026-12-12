@@ -1010,12 +1010,15 @@ struct DYDanmakuClock {
         anchorTime = t; anchorDate = Date(); playing = p; rate = r; slew = 0
         settleUntil = Date().addingTimeInterval(2.5)
         epoch += 1
+        // 跳转瞬态（播放器还报旧位置）不能混进稳态精度样本，否则日志误报上百秒偏差
+        Self.errSamples.removeAll()
     }
 
     /// 用户点了暂停/播放：立刻生效
     mutating func userToggle(_ t: Double, playing p: Bool, rate r: Double) {
         settleUntil = .distantPast
         anchorTime = t; anchorDate = Date(); playing = p; rate = r; slew = 0
+        Self.errSamples.removeAll()
     }
 
     /// 诊断：每次校准时预测值与播放器报告值的偏差（秒）
@@ -1026,16 +1029,6 @@ struct DYDanmakuClock {
         let predicted = self.now(now)
         let err = t - predicted
         let settling = now < settleUntil
-        if p, playing {
-            Self.errSamples.append(err)
-            if Self.errSamples.count >= 40 {
-                let e = Self.errSamples
-                let absMax = e.map { abs($0) }.max() ?? 0
-                let mean = e.reduce(0, +) / Double(e.count)
-                DYLiveModel.log("DDDMCLOCK n=\(e.count) mean=\(String(format: "%+.3f", mean))s maxAbs=\(String(format: "%.3f", absMax))s over50ms=\(e.filter { abs($0) > 0.05 }.count)")
-                Self.errSamples.removeAll()
-            }
-        }
         // 冷静期里播放器短暂报「暂停」（缓冲）不跟着停；其余情况状态/倍速变了就硬对齐
         let pausedBlip = settling && !p && playing
         let stateChanged = !pausedBlip && (p != playing || r != rate)
@@ -1051,6 +1044,19 @@ struct DYDanmakuClock {
         slew = max(-0.08, min(0.08, err / max(rate, 0.25)))
         if settling, abs(err) < 0.1 { settleUntil = .distantPast }
         rate = r
+        // 只在稳态（非冷静期、正常在播）采样：跳转瞬态/缓冲硬对齐不代表对时精度。
+        // 原来在硬对齐之前采样，把 seek 落地时播放器还在报的旧位置（偏差=跳转距离，上百秒）
+        // 记进样本 → 日志误报 maxAbs=110s。其实弹幕层 epoch 已清屏重出，那偏差根本没显示出来。
+        if p, playing, !settling {
+            Self.errSamples.append(err)
+            if Self.errSamples.count >= 40 {
+                let e = Self.errSamples
+                let absMax = e.map { abs($0) }.max() ?? 0
+                let mean = e.reduce(0, +) / Double(e.count)
+                DYLiveModel.log("DDDMCLOCK n=\(e.count) mean=\(String(format: "%+.3f", mean))s maxAbs=\(String(format: "%.3f", absMax))s over50ms=\(e.filter { abs($0) > 0.05 }.count)")
+                Self.errSamples.removeAll()
+            }
+        }
     }
 }
 
